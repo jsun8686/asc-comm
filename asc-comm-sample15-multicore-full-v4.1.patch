@@ -1,0 +1,645 @@
+diff --git a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README.md b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README.md
+index 0fd9a39..9994d9b 100644
+--- a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README.md
++++ b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README.md
+@@ -51,6 +51,7 @@ allgather交换后逐peer导入远端内存；随后按rank升序为每个peer
+ | 建链方式 | hcomm裸接口：EndpointCreate + MemReg/Export/Import + HcommChannelDesc + make_multi_channel_handle(EndpointHandle) |
+ | 调用方式 | AIV Kernel内`make_batch_handle`/`get_handle_ref`/`batch_commit`/`drain` |
+ | 测试规模 | `--repeats N`指定连续下发轮数，默认1 |
++| 并发核数 | `--cores N`指定kernel并发AIV核数（blockDim），通道按核静态分片（核g负责通道g, g+N, ...）；host按核分组建N个多通道句柄（每核独立共享队列/Jetty与实体），每核独立batch handle/commit/drain，默认1 |
+ | 时延统计 | 整轮wall时延（host event）与下发/commit/drain分段cycles（kernel `GetSystemCycle`），输出avg/min/max |
+ | 数据校验 | `--verify`开启逐轮回读校验，默认关闭 |
+ | 支持rank数 | 2至16，且不超过本机可用NPU数量 |
+diff --git a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md
+index 910ec65..62e5a33 100644
+--- a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md
++++ b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md
+@@ -57,6 +57,7 @@ actually read back in the current round can pass.
+ | Link setup | Raw hcomm: EndpointCreate + MemReg/Export/Import + HcommChannelDesc + make_multi_channel_handle(EndpointHandle) |
+ | API call mode | `make_batch_handle`/`get_handle_ref`/`batch_commit`/`drain` inside the AIV kernel |
+ | Test scale | `--repeats N` rounds, default 1 |
++| Concurrent cores | `--cores N` sets the kernel blockDim; channels are statically striped across cores (core g takes channels g, g+N, ...). The host builds one multi-channel handle per core group (each with its own shared queue/Jetty and entity); every core has its own batch handle/commit/drain, default 1 |
+ | Latency statistics | Per-round wall latency (host event) and issue/commit/drain cycles (kernel `GetSystemCycle`), avg/min/max |
+ | Data verification | `--verify` enables per-round read-back verification, off by default |
+ | Supported rank count | 2 to 16, no more than available NPUs on the host |
+diff --git a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm.asc b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm.asc
+index 88e9f50..25132aa 100644
+--- a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm.asc
++++ b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm.asc
+@@ -85,7 +85,9 @@ struct rank_resources {
+     {
+         // 多通道句柄须先于endpoint销毁（API约定）。
+         if (multi_channel_created) {
+-            (void)asc::destroy_multi_channel_handle(multi_channel);
++            for (uint32_t g = 0U; g < multi_channel_num; ++g) {
++                (void)asc::destroy_multi_channel_handle(multi_channel[g]);
++            }
+         }
+         if (mem_handle != nullptr && endpoint != nullptr) {
+             (void)HcommMemUnreg(endpoint, mem_handle);
+@@ -121,16 +123,19 @@ struct rank_resources {
+     aclrtStream stream{nullptr};       // 执行流
+     EndpointHandle endpoint{nullptr};  // 本端hcomm endpoint（裸接口创建）
+     HcommMemHandle mem_handle{nullptr};// 通信buffer注册句柄
+-    asc::multi_channel_handle multi_channel{0U}; // 多通道句柄（endpoint重载创建）
+-    bool multi_channel_created{false}; // 多通道句柄创建标志
++    asc::multi_channel_handle multi_channel[MAX_CORES]{}; // 每核一份的多通道句柄（endpoint重载创建，均覆盖全部通道）
++    uint32_t multi_channel_num{0U};      // 已创建的多通道句柄数（=并发核数）
++    bool multi_channel_created{false};   // 多通道句柄创建标志
+     void* device_buffer{nullptr};      // 通信buffer
+     uint8_t* device_context{nullptr};  // kernel上下文device副本
+ };
+ 
+-// 通信buffer大小：接收基址 + rank_num个分片。
+-uint64_t get_comm_buffer_size(uint32_t rank_num)
++// 通信buffer大小：接收基址 + cores*channel_num个分片（fullmesh每核每通道一个接收槽；
++// channel_num = rank_num - 1）。cores=1时与原公式逐位一致。
++uint64_t get_comm_buffer_size(uint32_t rank_num, uint32_t cores)
+ {
+-    return RECV_BASE_OFFSET + static_cast<uint64_t>(rank_num) * DATA_SIZE;
++    const uint64_t channel_num = rank_num > 0U ? static_cast<uint64_t>(rank_num - 1U) : 0U;
++    return RECV_BASE_OFFSET + static_cast<uint64_t>(cores) * channel_num * DATA_SIZE;
+ }
+ 
+ uint8_t get_data_value(uint32_t rank, uint32_t offset) { return static_cast<uint8_t>(rank * 53U + offset); }
+@@ -418,9 +423,9 @@ int32_t setup_local_identity(
+ }
+ 
+ // 分配通信buffer、填充本端数据并经裸hcomm接口注册/导出，为peer交换准备memDesc。
+-int32_t prepare_memory(rank_resources& resources, endpoint_exchange& local_exchange)
++int32_t prepare_memory(rank_resources& resources, endpoint_exchange& local_exchange, uint32_t cores)
+ {
+-    const uint64_t comm_buffer_size = get_comm_buffer_size(resources.rank_num);
++    const uint64_t comm_buffer_size = get_comm_buffer_size(resources.rank_num, cores);
+     EXAMPLES_CHECK(
+         aclrtMalloc(&resources.device_buffer, comm_buffer_size, ACL_MEM_MALLOC_HUGE_FIRST), ACL_SUCCESS,
+         resources.rank);
+@@ -481,9 +486,13 @@ int32_t exchange_endpoints(
+ }
+ 
+ // 逐peer导入远端内存、按rank升序填充channel描述，并经endpoint重载创建共享Jetty
+-// 多通道句柄。channel_descs的顺序即kernel内get_handle_ref的channel_index。
++// 多通道句柄。cores=1时全部通道建一个句柄；cores>1时每核独立建一个句柄，均覆盖全部通道descs、
++// 复用同一endpoint（每核独立实体/共享队列/Jetty；实证libhcomm拒绝endpoint内同名通道，故
++// 通道名按"_c<g>"唯一化，底层每通道对象全周期唯一写者）。kernel侧fullmesh：每核发全部
++// 通道，接收区按核分片（槽号 core*channel_num + 全局通道号），与peer端分片一一对应；
++// 不再按通道数收敛核数。
+ int32_t create_multi_channel(
+-    rank_resources& resources, const std::vector<endpoint_exchange>& exchanges, uint16_t hcomm_port,
++    rank_resources& resources, const std::vector<endpoint_exchange>& exchanges, uint16_t hcomm_port, uint32_t cores,
+     std::vector<uint32_t>& peer_ranks, std::vector<uint64_t>& remote_buffers)
+ {
+     peer_ranks.clear();
+@@ -495,9 +504,6 @@ int32_t create_multi_channel(
+     const uint32_t channel_num = static_cast<uint32_t>(peer_ranks.size());
+ 
+     remote_buffers.assign(resources.rank_num, 0U);
+-    std::vector<HcommChannelDesc> channel_descs(channel_num);
+-    std::vector<std::string> channel_names;
+-    channel_names.reserve(channel_num);
+     for (uint32_t i = 0U; i < channel_num; ++i) {
+         const uint32_t peer_rank = peer_ranks[i];
+         CommMem remote_mem{};
+@@ -506,7 +512,7 @@ int32_t create_multi_channel(
+                 resources.endpoint, exchanges[peer_rank].mem_desc, exchanges[peer_rank].mem_desc_len, &remote_mem),
+             0, resources.rank);
+         if (remote_mem.type != COMM_MEM_TYPE_DEVICE || remote_mem.addr == nullptr ||
+-            remote_mem.size < get_comm_buffer_size(resources.rank_num)) {
++            remote_mem.size < get_comm_buffer_size(resources.rank_num, cores)) {
+             std::fprintf(
+                 stderr, "[ERROR] rank %u: invalid remote mem from rank %u, type=%d addr=%p size=%llu\n", resources.rank,
+                 peer_rank, static_cast<int32_t>(remote_mem.type), remote_mem.addr,
+@@ -514,33 +520,57 @@ int32_t create_multi_channel(
+             return FAILURE;
+         }
+         remote_buffers[peer_rank] = reinterpret_cast<uint64_t>(remote_mem.addr);
+-
+-        EXAMPLES_CHECK(HcommChannelDescInit(&channel_descs[i], 1U), 0, resources.rank);
+-        channel_descs[i].remoteEndpoint = exchanges[peer_rank].endpoint;
+-        channel_descs[i].notifyNum = 1U;
+-        channel_descs[i].exchangeAllMems = true; // 两端endpoint各只注册1块内存，建链时全量交换
+-        // rank小者为SERVER（本地监听），大者为CLIENT（向对端监听端口发起连接）。
+-        channel_descs[i].role =
+-            resources.rank < peer_rank ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
+-        // 端口按rank对偏移（base + min*16 + max）：同机多endpoint各自监听不同端口，
+-        // 避免SERVER角色绑定同一端口冲突；两端按同一rank对算出同一端口。
+-        const uint32_t pair_index = std::min(resources.rank, peer_rank) * MAX_RANK_NUM + std::max(resources.rank, peer_rank);
+-        channel_descs[i].port = static_cast<uint16_t>(hcomm_port + pair_index);
+-        channel_descs[i].qos = 0U;
+-        // 通道名两端按下标对称生成同名，无需带外交换。
+-        channel_names.emplace_back(
+-            std::string("asccomm_batch_read_hcomm_") + std::to_string(std::min(resources.rank, peer_rank)) + "_" +
+-            std::to_string(std::max(resources.rank, peer_rank)));
+-        channel_descs[i].channelName = channel_names.back().c_str();
+     }
+ 
+-    EXAMPLES_CHECK(
+-        asc::make_multi_channel_handle(
+-            resources.endpoint, channel_descs.data(), channel_num, &resources.multi_channel),
+-        0, resources.rank);
++    if (cores == 0U || cores > MAX_CORES) {
++        std::fprintf(stderr, "[ERROR] rank %u: invalid cores=%u, expected [1, %u]\n", resources.rank, cores,
++                     MAX_CORES);
++        return FAILURE;
++    }
++    // fullmesh：不再按通道数收敛核数——cores>channels时多余核仍有完整通道集与独立接收区，
++    // 语义合法（原clamp为v1/v2分片时代防空转核的遗留）。
++    // v3：每核一个独立多通道句柄，均覆盖全部通道descs、复用同一endpoint。每次调用内部各建
++    // 一套通道+共享队列（独立实体/独立Jetty）。通道名与端口按核分组唯一化：libhcomm拒绝
++    // endpoint内同名通道重复创建（实证 ret=9），故名字加"_c<g>"后缀、端口按 pair*cores+g 偏移；
++    // 两端按同一(rank对,g)规则对称生成，无需带外交换。cores==1时名字/端口与原版完全一致。
++    for (uint32_t g = 0U; g < cores; ++g) {
++        std::vector<HcommChannelDesc> core_descs(channel_num);
++        std::vector<std::string> core_names;
++        core_names.reserve(channel_num);
++        for (uint32_t i = 0U; i < channel_num; ++i) {
++            const uint32_t peer_rank = peer_ranks[i];
++            EXAMPLES_CHECK(HcommChannelDescInit(&core_descs[i], 1U), 0, resources.rank);
++            core_descs[i].remoteEndpoint = exchanges[peer_rank].endpoint;
++            core_descs[i].notifyNum = 1U;
++            core_descs[i].exchangeAllMems = true; // 两端endpoint各只注册1块内存，建链时全量交换
++            // rank小者为SERVER（本地监听），大者为CLIENT（向对端监听端口发起连接）。
++            core_descs[i].role =
++                resources.rank < peer_rank ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
++            // 端口=base + pair_index*cores + g：rank对与核组共同偏移，避免SERVER角色端口冲突。
++            const uint32_t pair_index =
++                std::min(resources.rank, peer_rank) * MAX_RANK_NUM + std::max(resources.rank, peer_rank);
++            core_descs[i].port = static_cast<uint16_t>(hcomm_port + pair_index * cores + g);
++            core_descs[i].qos = 0U;
++            std::string name = std::string("asccomm_batch_read_hcomm_") +
++                std::to_string(std::min(resources.rank, peer_rank)) + "_" +
++                std::to_string(std::max(resources.rank, peer_rank));
++            if (cores > 1U) {
++                name += "_c" + std::to_string(g);
++            }
++            core_names.emplace_back(name);
++            core_descs[i].channelName = core_names.back().c_str();
++        }
++        EXAMPLES_CHECK(
++            asc::make_multi_channel_handle(
++                resources.endpoint, core_descs.data(), channel_num, &resources.multi_channel[g]),
++            0, resources.rank);
++    }
++    resources.multi_channel_num = cores;
+     resources.multi_channel_created = true;
+     std::printf(
+-        "[rank %u] make_multi_channel_handle ok (endpoint overload), channels=%u\n", resources.rank, channel_num);
++        "[rank %u] make_multi_channel_handle ok (endpoint overload, per-core full-desc handles, unique "
++        "names/ports), channels=%u, core groups=%u\n",
++        resources.rank, channel_num, cores);
+     return SUCCESS;
+ }
+ 
+@@ -555,13 +585,22 @@ struct round_sample {
+ 
+ // rank 0多轮批量读：每轮独立context完整下发（read_nbi→batch_commit→drain），多轮复用同一
+ // 多通道句柄；统计整轮wall时延与kernel内分段cycles，可选逐轮回读校验。失败即终止并保留已完成轮次。
++// cores>1时kernel多核并发（fullmesh）：每核发全部通道，接收槽号 core*channel_num+通道号，
++// 分段cycles取各核max。single_active模式下仅核0工作并写满全部接收槽（判别多核并发是否必需）。
+ int32_t run_kernel_rounds(
+     rank_resources& resources, const std::vector<uint32_t>& peer_ranks, const std::vector<uint64_t>& remote_buffers,
+-    uint32_t repeats, bool verify, std::vector<round_sample>& samples)
++    uint32_t repeats, bool verify, uint32_t cores, bool single_active, std::vector<round_sample>& samples)
+ {
+     if (peer_ranks.empty() || peer_ranks.size() > MAX_CHANNEL_NUM) {
+         return FAILURE;
+     }
++    if (cores == 0U || cores > MAX_CORES) {
++        std::fprintf(stderr, "[ERROR] rank %u: invalid cores=%u, expected [1, %u]\n", resources.rank, cores,
++                     MAX_CORES);
++        return FAILURE;
++    }
++    const uint32_t channel_num = static_cast<uint32_t>(peer_ranks.size());
++    const uint64_t recv_region_size = static_cast<uint64_t>(cores) * channel_num * DATA_SIZE;
+ 
+     aclrtEvent start_event = nullptr;
+     aclrtEvent stop_event = nullptr;
+@@ -571,10 +610,14 @@ int32_t run_kernel_rounds(
+     int32_t status = SUCCESS;
+     for (uint32_t round = 0U; round < repeats; ++round) {
+         batch_context context{};
+-        context.multi_channel = resources.multi_channel;
++        for (uint32_t g = 0U; g < cores; ++g) {
++            context.multi_channel[g] = resources.multi_channel[g];
++        }
+         context.local_buffer = reinterpret_cast<uint64_t>(resources.device_buffer);
+         context.recv_base = RECV_BASE_OFFSET;
+         context.channel_num = static_cast<uint32_t>(peer_ranks.size());
++        context.core_num = cores;
++        context.single_active = single_active ? 1U : 0U;
+         for (size_t channel_index = 0U; channel_index < peer_ranks.size(); ++channel_index) {
+             context.remote_buffers[channel_index] = remote_buffers[peer_ranks[channel_index]];
+         }
+@@ -583,18 +626,18 @@ int32_t run_kernel_rounds(
+             aclrtMemcpy(resources.device_context, sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE),
+             ACL_SUCCESS, resources.rank);
+         if (verify) {
+-            // 新鲜性校验：每轮下发前清零本端接收区（recv_base起channel_num个分片），校验只认
+-            // 本轮落地数据，上一轮残留数据无法蒙混；memset为同步接口且在start event之前，
+-            // 不计入wall窗口。
++            // 新鲜性校验：每轮下发前清零本端接收区（recv_base起cores*channel_num个分片），
++            // 校验只认本轮落地数据，上一轮残留数据无法蒙混；memset为同步接口且在start
++            // event之前，不计入wall窗口。
+             EXAMPLES_CHECK(
+                 aclrtMemset(
+-                    reinterpret_cast<uint8_t*>(resources.device_buffer) + RECV_BASE_OFFSET,
+-                    peer_ranks.size() * DATA_SIZE, 0, peer_ranks.size() * DATA_SIZE),
++                    reinterpret_cast<uint8_t*>(resources.device_buffer) + RECV_BASE_OFFSET, recv_region_size, 0,
++                    recv_region_size),
+                 ACL_SUCCESS, resources.rank);
+         }
+         // event夹在kernel前后测整轮wall时延；H2D的context同步拷贝不进窗口。
+         EXAMPLES_CHECK(aclrtRecordEvent(start_event, resources.stream), ACL_SUCCESS, resources.rank);
+-        asccomm_batch_read_hcomm_kernel<<<1U, nullptr, resources.stream>>>(resources.device_context);
++        asccomm_batch_read_hcomm_kernel<<<cores, nullptr, resources.stream>>>(resources.device_context);
+         EXAMPLES_CHECK(aclrtRecordEvent(stop_event, resources.stream), ACL_SUCCESS, resources.rank);
+         EXAMPLES_CHECK(aclrtSynchronizeStream(resources.stream), ACL_SUCCESS, resources.rank);
+         float wall_ms = 0.0F;
+@@ -603,45 +646,92 @@ int32_t run_kernel_rounds(
+             aclrtMemcpy(&context, sizeof(context), resources.device_context, sizeof(context), ACL_MEMCPY_DEVICE_TO_HOST),
+             ACL_SUCCESS, resources.rank);
+ 
+-        round_sample sample{round, static_cast<double>(wall_ms) * 1000.0, context.issue_cycles,
+-                            context.commit_cycles, context.drain_cycles};
++        // 汇总各核状态：分段cycles取各核max（各核cycle计数器不同源，max近似整轮瓶颈段）。
++        round_sample sample{round, static_cast<double>(wall_ms) * 1000.0, 0U, 0U, 0U};
++        int32_t first_failed_core = -1;
++        for (uint32_t core = 0U; core < context.core_num; ++core) {
++            const core_status& cs = context.cores[core];
++            sample.issue_cycles = std::max(sample.issue_cycles, cs.issue_cycles);
++            sample.commit_cycles = std::max(sample.commit_cycles, cs.commit_cycles);
++            sample.drain_cycles = std::max(sample.drain_cycles, cs.drain_cycles);
++            if (cs.result != KERNEL_SUCCESS && first_failed_core < 0) {
++                first_failed_core = static_cast<int32_t>(core);
++            }
++        }
+         const char* verify_text = "";
+-        if (context.result != KERNEL_SUCCESS) {
+-            std::fprintf(
+-                stderr, "[ERROR] rank %u: round %u: %s, asccomm ret=%d\n", resources.rank, round,
+-                get_kernel_error(context.result), context.asccomm_result);
++        if (first_failed_core >= 0) {
++            for (uint32_t core = 0U; core < context.core_num; ++core) {
++                const core_status& cs = context.cores[core];
++                if (cs.result != KERNEL_SUCCESS) {
++                    std::fprintf(
++                        stderr, "[ERROR] rank %u: round %u: core %u: %s, asccomm ret=%d\n", resources.rank, round,
++                        core, get_kernel_error(cs.result), cs.asccomm_result);
++                }
++            }
+             samples.push_back(sample);
+             status = FAILURE;
+             break;
+         }
+         if (verify) {
+-            // 逐轮回读本端接收区分片，校验与peer发送图案一致。
+-            const uint64_t comm_buffer_size = get_comm_buffer_size(resources.rank_num);
++            // 逐轮回读本端接收区全部分片（fullmesh布局：槽(core,c)存peer_c发往本核core的数据），
++            // 校验与peer发送图案一致。
++            const uint64_t comm_buffer_size = get_comm_buffer_size(resources.rank_num, cores);
+             std::vector<uint8_t> host_buffer(static_cast<size_t>(comm_buffer_size), 0U);
+             EXAMPLES_CHECK(
+                 aclrtMemcpy(
+                     host_buffer.data(), comm_buffer_size, resources.device_buffer, comm_buffer_size,
+                     ACL_MEMCPY_DEVICE_TO_HOST),
+                 ACL_SUCCESS, resources.rank);
+-            bool mismatch = false;
+-            for (size_t channel_index = 0U; channel_index < peer_ranks.size() && !mismatch; ++channel_index) {
+-                const uint32_t peer_rank = peer_ranks[channel_index];
+-                const uint64_t slice_offset = RECV_BASE_OFFSET + channel_index * DATA_SIZE;
+-                for (uint32_t offset = 0U; offset < DATA_SIZE; ++offset) {
+-                    uint8_t actual = host_buffer[slice_offset + offset];
+-                    uint8_t expected = get_data_value(peer_rank, offset);
+-                    if (actual != expected) {
+-                        std::fprintf(
+-                            stderr,
+-                            "[ERROR] rank %u: round %u: data from rank %u mismatch at %u, actual=0x%02x, "
+-                            "expected=0x%02x\n",
+-                            resources.rank, round, peer_rank, offset, actual, expected);
+-                        mismatch = true;
+-                        break;
++            // 全扫所有(core,channel)分片：多核并发排障需要完整图景（首错即停会掩盖"到底几片零"）。
++            std::vector<uint32_t> bad_slices;
++            for (uint32_t core = 0U; core < cores; ++core) {
++                for (size_t channel_index = 0U; channel_index < peer_ranks.size(); ++channel_index) {
++                    const uint32_t peer_rank = peer_ranks[channel_index];
++                    const uint64_t slice_offset =
++                        RECV_BASE_OFFSET + (static_cast<uint64_t>(core) * channel_num + channel_index) * DATA_SIZE;
++                    for (uint32_t offset = 0U; offset < DATA_SIZE; ++offset) {
++                        uint8_t actual = host_buffer[slice_offset + offset];
++                        uint8_t expected = get_data_value(peer_rank, offset);
++                        if (actual != expected) {
++                            std::fprintf(
++                                stderr,
++                                "[ERROR] rank %u: round %u: data from rank %u mismatch at core %u slice %u, offset "
++                                "%u, actual=0x%02x, expected=0x%02x\n",
++                                resources.rank, round, peer_rank, core, static_cast<uint32_t>(channel_index), offset,
++                                actual, expected);
++                            bad_slices.push_back(core * channel_num + static_cast<uint32_t>(channel_index));
++                            break;
++                        }
+                     }
+                 }
+             }
+-            if (mismatch) {
++            if (!bad_slices.empty()) {
++                // 打印全部核的分段数据：输家核的drain是否真等、赢家核是否正常，一次看清。
++                // 诊断扩展：mc/bh首字+issue迭代数+read_nbi返回，定位静默空转点
++                // （bh=0 对应 asccomm.h 文档定义的零值非法句柄）。
++                for (uint32_t core = 0U; core < context.core_num; ++core) {
++                    const core_status& cs = context.cores[core];
++                    std::fprintf(
++                        stderr,
++                        "[DIAG] rank %u: round %u: core %u: result=%d asccomm=%d issue=%llu commit=%llu "
++                        "drain=%llu cycles | mc=0x%llx bh=0x%llx iters=%u rd=%d,%d,%d,%d\n",
++                        resources.rank, round, core, static_cast<int32_t>(cs.result), cs.asccomm_result,
++                        static_cast<unsigned long long>(cs.issue_cycles),
++                        static_cast<unsigned long long>(cs.commit_cycles),
++                        static_cast<unsigned long long>(cs.drain_cycles),
++                        static_cast<unsigned long long>(cs.mc_first_u64),
++                        static_cast<unsigned long long>(cs.bh_first_u64), cs.issue_iters, cs.rd_ret[0], cs.rd_ret[1],
++                        cs.rd_ret[2], cs.rd_ret[3]);
++                }
++                std::fprintf(
++                    stderr, "[ERROR] rank %u: round %u: verify failed on %zu/%llu slices:", resources.rank, round,
++                    bad_slices.size(), static_cast<unsigned long long>(cores) * channel_num);
++                for (uint32_t slice : bad_slices) {
++                    std::fprintf(
++                        stderr, " (core %u, ch%u peer %u)", slice / channel_num, slice % channel_num,
++                        peer_ranks[slice % channel_num]);
++                }
++                std::fprintf(stderr, "\n");
+                 samples.push_back(sample);
+                 status = FAILURE;
+                 break;
+@@ -695,9 +785,9 @@ void print_round_summary(uint32_t rank, const std::vector<round_sample>& samples
+ 
+ // rank入口函数，由process_group在每个子进程中调用；返回值即进程退出码。
+ int32_t run_rank(
+-    uint32_t rank, uint32_t rank_num, uint32_t device_id, uint32_t repeats, bool verify,
++    uint32_t rank, uint32_t rank_num, uint32_t device_id, uint32_t repeats, bool verify, uint32_t cores,
+     const std::string& ctrl_endpoint, const std::string& eid_hex, const std::string& rootinfo_path,
+-    uint16_t hcomm_port)
++    uint16_t hcomm_port, bool single_active)
+ {
+     rank_resources resources{};
+     resources.rank = rank;
+@@ -723,7 +813,7 @@ int32_t run_rank(
+     EXAMPLES_CHECK(setup_local_identity(resources, symbols, eid_hex, rootinfo_path, local_exchange), SUCCESS, rank);
+ 
+     // 分配通信buffer、填充本端数据并注册/导出。
+-    EXAMPLES_CHECK(prepare_memory(resources, local_exchange), SUCCESS, rank);
++    EXAMPLES_CHECK(prepare_memory(resources, local_exchange, cores), SUCCESS, rank);
+ 
+     // 交换全体rank的endpoint描述与memDesc。
+     std::vector<endpoint_exchange> exchanges;
+@@ -732,17 +822,18 @@ int32_t run_rank(
+     // 逐peer导入远端内存并创建共享Jetty多通道句柄。
+     std::vector<uint32_t> peer_ranks;
+     std::vector<uint64_t> remote_buffers;
+-    EXAMPLES_CHECK(create_multi_channel(resources, exchanges, hcomm_port, peer_ranks, remote_buffers), SUCCESS, rank);
++    EXAMPLES_CHECK(create_multi_channel(resources, exchanges, hcomm_port, cores, peer_ranks, remote_buffers), SUCCESS, rank);
+ 
+     bool rounds_ok = true;
+     if (rank == 0U) {
+         // rank 0多轮批量下发跨peer读任务，多轮复用同一多通道句柄，用于验证同通道
+         // 多轮下发的稳定性（裸hcomm建链路径）。
+         std::vector<round_sample> samples;
+-        if (run_kernel_rounds(resources, peer_ranks, remote_buffers, repeats, verify, samples) != SUCCESS) {
++        if (run_kernel_rounds(resources, peer_ranks, remote_buffers, repeats, verify, cores, single_active, samples) != SUCCESS) {
+             rounds_ok = false;
+         }
+-        print_round_summary(rank, samples, verify);
++        // 失败时verify_text留空，避免"已校验通过"的误读。
++        print_round_summary(rank, samples, verify && rounds_ok);
+     }
+     // rank 0的读全部落地后才离开：peer侧保持进程存活，kernel-done barrier保证对端
+     // endpoint/channel/内存注册在rank 0读完成前不被提前释放。
+@@ -763,13 +854,17 @@ int32_t main(int32_t argc, char** argv)
+     if (argc < 3) {
+         std::fprintf(
+             stderr,
+-            "Usage: %s <tcp://ip:port> <rank_size> [device_list] [--repeats N] [--verify] [--eid HEX] "
++            "Usage: %s <tcp://ip:port> <rank_size> [device_list] [--repeats N] [--verify] [--cores N] [--eid HEX] "
+             "[--rootinfo PATH] [--hcomm-port N]\n",
+             argv[0]);
+         std::fprintf(stderr, "  device_list: comma-separated NPU ids bound to rank 0..rank_size-1, e.g. 0,2,4,6; "
+                              "default: rank i uses device i\n");
+         std::fprintf(stderr, "  --repeats N: kernel launch rounds on rank 0, default 1\n");
+         std::fprintf(stderr, "  --verify: per-round read-back data verification on rank 0, default off\n");
++        std::fprintf(stderr, "  --cores N: concurrent AIV cores of the kernel (blockDim); each core issues all "
++                             "channels via its own per-core handle, receive slices are per-core; default 1\n");
++        std::fprintf(stderr, "  --single-active: only core 0 works and fills all per-core receive slices; "
++                             "discriminator for multi-core concurrency (requires --cores > 1), default off\n");
+         std::fprintf(stderr, "  --eid HEX: override local EID (32 hex chars, same value for all rank processes; "
+                              "intended for single-rank debugging only)\n");
+         std::fprintf(stderr, "  --rootinfo PATH: hccl_rootinfo.json path for per-device EID lookup, "
+@@ -790,6 +885,8 @@ int32_t main(int32_t argc, char** argv)
+     }
+     uint32_t repeats = 1U;
+     bool verify = false;
++    uint32_t cores = 1U;
++    bool single_active = false;
+     std::string eid_hex;
+     std::string rootinfo_path = DEFAULT_ROOTINFO_PATH;
+     uint32_t hcomm_port = DEFAULT_HCOMM_PORT;
+@@ -798,6 +895,15 @@ int32_t main(int32_t argc, char** argv)
+         const std::string arg = argv[i];
+         if (arg == "--verify") {
+             verify = true;
++        } else if (arg == "--single-active") {
++            single_active = true;
++        } else if (arg == "--cores") {
++            if (++i >= argc || !examples::parse_uint32(argv[i], cores, 1U)) {
++                std::fprintf(stderr, "invalid --cores value\n");
++                return FAILURE;
++            }
++        } else if (arg.rfind("--cores=", 0) == 0 && examples::parse_uint32(arg.c_str() + 8, cores, 1U)) {
++            // --cores=N 形式，已在条件中解析。
+         } else if (arg == "--repeats") {
+             if (++i >= argc || !examples::parse_uint32(argv[i], repeats, 1U)) {
+                 std::fprintf(stderr, "invalid --repeats value\n");
+@@ -847,8 +953,8 @@ int32_t main(int32_t argc, char** argv)
+     per_rank_args.reserve(rank_num);
+     for (uint32_t rank = 0U; rank < rank_num; ++rank) {
+         per_rank_args.emplace_back(
+-            rank, rank_num, device_list[rank], repeats, verify, endpoint, eid_hex, rootinfo_path,
+-            static_cast<uint16_t>(hcomm_port));
++            rank, rank_num, device_list[rank], repeats, verify, cores, endpoint, eid_hex, rootinfo_path,
++            static_cast<uint16_t>(hcomm_port), single_active);
+     }
+ 
+     examples::process_group group;
+diff --git a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm_def.h b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm_def.h
+index c1a6c6e..a779a1c 100644
+--- a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm_def.h
++++ b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm_def.h
+@@ -20,24 +20,37 @@ namespace asccomm_batch_read_hcomm_example {
+ constexpr uint32_t DEFAULT_RANK_NUM = 2U;
+ constexpr uint32_t MAX_RANK_NUM = 16U;
+ constexpr uint32_t MAX_CHANNEL_NUM = MAX_RANK_NUM - 1U;
++constexpr uint32_t MAX_CORES = 48U; // AIV物理核数上限
+ constexpr uint32_t DATA_SIZE = 256U;
+ constexpr uint64_t SEND_OFFSET = 0U;
+ constexpr uint64_t RECV_BASE_OFFSET = DATA_SIZE;
+ constexpr uint32_t BATCH_BUFFER_SIZE = 2048U;
+ constexpr char MEMORY_TAG[] = "asccomm_batch_read_hcomm";
+ 
++// 单核执行状态：多核并发时每核写自己的槽位（按GetBlockIdx索引），互不竞争。
++struct core_status {
++    kernel_result result;      // kernel执行结果
++    int32_t asccomm_result;    // asccomm接口返回码
++    uint64_t issue_cycles;     // 本核逐通道read_nbi下发cycles（PipeBarrier包裹）
++    uint64_t commit_cycles;    // 本核batch_commit cycles
++    uint64_t drain_cycles;     // 本核drain cycles
++    // 诊断扩展：定位"API全成功但数据零"的静默空转——判别make_batch_handle是否返回零值非法句柄。
++    uint64_t mc_first_u64;     // context->multi_channel[core]首字（host下发的实体句柄）
++    uint64_t bh_first_u64;     // make_batch_handle返回值首字（零值=文档定义的非法句柄）
++    uint32_t issue_iters;      // 实际执行的read_nbi次数（判别issue循环是否空转）
++    int32_t rd_ret[8];         // 前8次read_nbi返回值（-1=入队即失败；全0且数据零=静默空转）
++};
++
+ // host下发给kernel的批量读上下文。
+ struct batch_context {
+-    uint64_t multi_channel;                   // 多通道句柄
++    uint64_t multi_channel[MAX_CORES];        // 每核一份的多通道句柄（按GetBlockIdx索引）
+     uint64_t local_buffer;                    // 本端通信buffer地址
+     uint64_t remote_buffers[MAX_CHANNEL_NUM]; // 各逻辑通道的对端buffer地址
+     uint64_t recv_base;                       // 本端接收区分片基址（相对local_buffer的字节偏移）
+     uint32_t channel_num;                     // 逻辑通道数
+-    kernel_result result;                     // kernel执行结果
+-    int32_t asccomm_result;                   // asccomm接口返回码
+-    uint64_t issue_cycles;                    // 逐通道read_nbi下发cycles（PipeBarrier包裹）
+-    uint64_t commit_cycles;                   // batch_commit cycles
+-    uint64_t drain_cycles;                    // drain cycles
++    uint32_t core_num;                        // 并发核数（blockDim），单核为1
++    uint32_t single_active;                   // --single-active：仅核0工作并写满全部接收槽，其余核直接退出
++    core_status cores[MAX_CORES];             // 每核状态槽
+ };
+ 
+ } // namespace asccomm_batch_read_hcomm_example
+diff --git a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm_kernel.cpp b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm_kernel.cpp
+index 42484b3..ef3703c 100644
+--- a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm_kernel.cpp
++++ b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm_kernel.cpp
+@@ -13,9 +13,15 @@
+ 
+ #include "asccomm_batch_read_hcomm_def.h"
+ 
+-// 设备侧多通道批量读：与14_asccomm_urma_batch_read完全一致的kernel侧逻辑——多通道batch handle
++// 设备侧多通道批量读：与14_asccomm_urma_batch_read一致的kernel侧逻辑——多通道batch handle
+ // 绑定一块UB工作区，逐通道get_handle_ref后添加read_nbi，一次batch_commit统一提交、drain等待
+ // 全部完成。本样例的差异仅在host侧建链方式（裸hcomm Endpoint/Channel接口，无HCCL通信域）。
++// 多核并发（fullmesh）：blockDim=core_num，每核发全部通道——host按核分组建core_num个多通道
++// 句柄（每核独立实体/共享队列，通道名按"_c<g>"唯一化，实证libhcomm拒绝endpoint内同名通道），
++// 核间操作的是不同底层通道对象，满足BatchHandle期间独占通道约束；接收区按核分片：
++// 核g通道c落地于 recv_base + (g*channel_num + c)*DATA_SIZE，与peer端分片一一对应；
++// 每核拥有独立UB工作区与batch handle，commit/drain各等各的；每核状态写context->cores[g]，
++// host侧汇总。cores=1时与原单核行为逐位一致。
+ namespace asccomm_batch_read_hcomm_example {
+ 
+ class kernel_asccomm_batch_read_hcomm {
+@@ -32,49 +38,79 @@ public:
+ 
+     __aicore__ inline void process()
+     {
+-        context->result = KERNEL_SUCCESS;
+-        context->asccomm_result = asc::HCOMM_SUCCESS;
+-        // 批量接口无需asccomm_init：UB工作区由make_batch_handle绑定；
+-        // 多通道句柄用于向多个对端批量提交，get_handle_ref切换逻辑通道与远端内存。
++        const uint32_t core = static_cast<uint32_t>(AscendC::GetBlockIdx());
++        __gm__ core_status* status = &context->cores[core];
++        status->result = KERNEL_SUCCESS;
++        status->asccomm_result = asc::HCOMM_SUCCESS;
++        // 诊断：记录host下发的实体句柄首字，供host核对每核句柄是否各不相同且非零。
++        status->mc_first_u64 = context->multi_channel[core];
++
++        // --single-active判别模式：核>=1直接退出（状态保持SUCCESS、全零cycles），
++        // 核0写满全部接收槽（含其他核的槽）。判别"失败是否必须多核并发活跃"：
++        // PASS→并发竞态（make_batch_handle并发取句柄互踩，候选）；FAIL→核0单独仍坏，方向再反转。
++        if (context->single_active != 0U && core != 0U) {
++            return;
++        }
++
++        // 批量接口无需asccomm_init：UB工作区由make_batch_handle绑定。
++        // 每核消费自己的多通道句柄（host每核独立创建，均覆盖全部通道，独立共享队列/Jetty）；
++        // 实体desc数组与全局通道号一致，get_handle_ref的channel_idx直接用全局通道号。
++        // fullmesh：本核发全部通道，经自己句柄的同名异对象通道写入peer对应接收槽
++        // （peer端核g的本槽），每底层通道全周期唯一写者。
+         auto multi_batch_handle = asccomm.make_batch_handle(
+-            static_cast<asc::multi_channel_handle>(context->multi_channel), batch_buf, BATCH_BUFFER_SIZE);
++            static_cast<asc::multi_channel_handle>(context->multi_channel[core]), batch_buf, BATCH_BUFFER_SIZE);
++        // 诊断：零值=asccomm.h文档定义的非法batch handle（实体无效或远端内存选择失败），
++        // 后续read_nbi/commit/drain对其静默空转返回成功——与观测到的"issue=0全成功全零数据"签名吻合。
++        status->bh_first_u64 = *reinterpret_cast<uint64_t*>(&multi_batch_handle);
+ 
+         AscendC::PipeBarrier<PIPE_ALL>();
+         uint64_t t0 = AscendC::GetSystemCycle();
+-        for (uint32_t channel_index = 0U; channel_index < context->channel_num; ++channel_index) {
+-            GM_ADDR remote_addr = reinterpret_cast<GM_ADDR>(context->remote_buffers[channel_index]) + SEND_OFFSET;
+-            GM_ADDR local_addr = local_buffer + context->recv_base + channel_index * DATA_SIZE;
+-            // 多通道共享同一batch handle与工作区，get_handle_ref切换当前逻辑通道与远端内存。
+-            auto& peer_batch_handle = asccomm.get_handle_ref(multi_batch_handle, channel_index, remote_addr);
+-            context->asccomm_result = asccomm.read_nbi(peer_batch_handle, local_addr, remote_addr, DATA_SIZE);
+-            if (context->asccomm_result != asc::HCOMM_SUCCESS) {
+-                context->issue_cycles = AscendC::GetSystemCycle() - t0;
+-                context->result = KERNEL_READ_FAILED;
+-                return;
++        // 全通道下发：通道c的远端数据落入本核接收槽 (core*channel_num + c)。
++        // single_active模式：核0遍历全部槽主core，把每个（槽主,通道）槽都写一遍。
++        const uint32_t slot_owner_begin = (context->single_active != 0U) ? 0U : core;
++        const uint32_t slot_owner_end = (context->single_active != 0U) ? context->core_num : core + 1U;
++        for (uint32_t slot_owner = slot_owner_begin; slot_owner < slot_owner_end; ++slot_owner) {
++            for (uint32_t channel_index = 0U; channel_index < context->channel_num; ++channel_index) {
++                GM_ADDR remote_addr = reinterpret_cast<GM_ADDR>(context->remote_buffers[channel_index]) + SEND_OFFSET;
++                GM_ADDR local_addr = local_buffer + context->recv_base +
++                    (slot_owner * context->channel_num + channel_index) * DATA_SIZE;
++                // 多通道共享同一batch handle与工作区，get_handle_ref切换当前逻辑通道与远端内存。
++                auto& peer_batch_handle = asccomm.get_handle_ref(multi_batch_handle, channel_index, remote_addr);
++                const int32_t rd_ret = asccomm.read_nbi(peer_batch_handle, local_addr, remote_addr, DATA_SIZE);
++                if (status->issue_iters < 8U) {
++                    status->rd_ret[status->issue_iters] = rd_ret;
++                }
++                status->issue_iters++;
++                status->asccomm_result = rd_ret;
++                if (rd_ret != asc::HCOMM_SUCCESS) {
++                    status->issue_cycles = AscendC::GetSystemCycle() - t0;
++                    status->result = KERNEL_READ_FAILED;
++                    return;
++                }
+             }
+         }
+         AscendC::PipeBarrier<PIPE_ALL>();
+         uint64_t t1 = AscendC::GetSystemCycle();
+-        context->issue_cycles = t1 - t0;
++        status->issue_cycles = t1 - t0;
+ 
+         // 统一提交当前批次；提交成功后句柄与工作区可复用提交下一批。
+         t0 = AscendC::GetSystemCycle();
+-        context->asccomm_result = asccomm.batch_commit(multi_batch_handle);
++        status->asccomm_result = asccomm.batch_commit(multi_batch_handle);
+         AscendC::PipeBarrier<PIPE_ALL>();
+         t1 = AscendC::GetSystemCycle();
+-        context->commit_cycles = t1 - t0;
+-        if (context->asccomm_result != asc::HCOMM_SUCCESS) {
+-            context->result = KERNEL_COMMIT_FAILED;
++        status->commit_cycles = t1 - t0;
++        if (status->asccomm_result != asc::HCOMM_SUCCESS) {
++            status->result = KERNEL_COMMIT_FAILED;
+             return;
+         }
+         // 等待该批量句柄提交的全部任务完成。
+         t0 = AscendC::GetSystemCycle();
+-        context->asccomm_result = asccomm.drain(multi_batch_handle);
++        status->asccomm_result = asccomm.drain(multi_batch_handle);
+         AscendC::PipeBarrier<PIPE_ALL>();
+         t1 = AscendC::GetSystemCycle();
+-        context->drain_cycles = t1 - t0;
+-        if (context->asccomm_result != asc::HCOMM_SUCCESS) {
+-            context->result = KERNEL_DRAIN_FAILED;
++        status->drain_cycles = t1 - t0;
++        if (status->asccomm_result != asc::HCOMM_SUCCESS) {
++            status->result = KERNEL_DRAIN_FAILED;
+         }
+     }
+ 

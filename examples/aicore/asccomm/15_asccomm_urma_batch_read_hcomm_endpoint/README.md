@@ -42,6 +42,10 @@ allgather交换后逐peer导入远端内存；随后按rank升序为每个peer�
 重载创建共享Jetty多通道句柄。rank 0可按`--repeats N`连续下发N轮，验证同一多通道句柄多轮
 复用的稳定性；`--verify`开启逐轮回读校验，校验失败打印轮次、数据来源rank与偏移。
 为排除残留数据干扰，`--verify`模式下每轮下发前清零本端接收区分片，只有本轮真正读回的数据才能通过校验。
+`--cores N`多核并发时，host为每核用同一份EndpointDesc（同EID）重复创建一个独立endpoint：
+hcomm中JettyContext按endpoint对象私有、同一endpoint上所有channel共享唯一Jetty提交队列
+（SQ/CQ），故"每核独立队列"必须以"每核独立endpoint"实现（v4.1在同一endpoint上按核建
+多通道句柄的方案会让多核并发写同一条SQ互相覆盖，详见注意事项）。
 
 ### 样例规格
 
@@ -51,6 +55,7 @@ allgather交换后逐peer导入远端内存；随后按rank升序为每个peer�
 | 建链方式 | hcomm裸接口：EndpointCreate + MemReg/Export/Import + HcommChannelDesc + make_multi_channel_handle(EndpointHandle) |
 | 调用方式 | AIV Kernel内`make_batch_handle`/`get_handle_ref`/`batch_commit`/`drain` |
 | 测试规模 | `--repeats N`指定连续下发轮数，默认1 |
+| 并发核数 | `--cores N`指定kernel并发AIV核数（blockDim），每核发全部通道；host为每核用同一份EndpointDesc（同EID）创建独立endpoint并各自建多通道句柄（每个endpoint独享一条Jetty，SQ/CQ物理隔离），每核独立batch handle/commit/drain，默认1 |
 | 时延统计 | 整轮wall时延（host event）与下发/commit/drain分段cycles（kernel `GetSystemCycle`），输出avg/min/max |
 | 数据校验 | `--verify`开启逐轮回读校验，默认关闭 |
 | 支持rank数 | 2至16，且不超过本机可用NPU数量 |
@@ -61,13 +66,14 @@ allgather交换后逐peer导入远端内存；随后按rank升序为每个peer�
    rank间通过命令行指定的TCP控制通道（`examples/aicore/utils/rank_sync.h`）做allgather与
    barrier同步。
 2. 各rank初始化ACL后，解析本卡物理ID与超节点位置信息（phy/sdid/server/superPod），并从
-   hccl_rootinfo.json按卡号解析本卡EID（`--eid`可显式覆盖），填充EndpointDesc后经
-   `HcommEndpointCreate`创建本端Endpoint。
-3. 各rank分配通信buffer、填充本端数据，`HcommMemReg`注册后经`HcommMemExport`导出memDesc；
-   控制通道allgather交换全体rank的EndpointDesc与memDesc（该allgather同时充当数据就绪同步点）。
-4. 各rank逐peer执行`HcommMemImport`导入远端内存，按rank升序填充channel描述（角色按rank
-   大小取SERVER/CLIENT，端口两端同值，通道名按rank对生成），随后调用
-   `asc::make_multi_channel_handle`的EndpointHandle重载创建共享Jetty多通道句柄
+   hccl_rootinfo.json按卡号解析本卡EID（`--eid`可显式覆盖），填充EndpointDesc。
+3. 各rank分配通信buffer并填充本端数据；`--cores N`时用同一份EndpointDesc为每核创建一个
+   独立endpoint（同EID多endpoint，各自独享Jetty），在每个endpoint上`HcommMemReg`注册
+   （进程级MR去重复用）并经`HcommMemExport`导出memDesc；控制通道allgather按
+   `[rank*cores + g]`交换全体rank的每核EndpointDesc与memDesc（该allgather同时充当数据就绪同步点）。
+4. 各rank逐(peer,核组)执行`HcommMemImport`导入远端内存，按rank升序填充channel描述（角色按rank
+   大小取SERVER/CLIENT，端口两端同值，通道名按rank对+核组生成），核g的通道集在其独立
+   endpoint上调用`asc::make_multi_channel_handle`创建多通道句柄
    （内部完成共享队列通道创建、就绪等待与设备侧实体构建）。
 5. rank 0逐轮下发kernel：构造batch handle，为每个peer填充一个读任务引用后统一
    `batch_commit`，`drain`等待整批任务完成；每轮独立context，kernel回传分段cycles。
@@ -152,6 +158,11 @@ allgather交换后逐peer导入远端内存；随后按rank升序为每个peer�
   `/etc/hccl_rootinfo.json`（一般由HCCL初始化生成），文件缺失时用`--eid`显式指定。
 - 通道角色按rank大小分配（小者SERVER监听、大者CLIENT连接），端口按rank对偏移（`base+i*16+j`，两端
   按同一rank对算出同一端口），通道按channelName配对；`--hcomm-port`为基端口，需避开已占用端口段。
+- **多核并发必须"每核独立endpoint"**：hcomm中同一endpoint上创建的所有channel共享唯一Jetty
+  （提交队列SQ/CQ），并发使用共享Jetty的channel不被支持（`HcommChannelCreateWithConfig`约束
+  "共享Jetty的不同Channel不支持并发使用"）。本样例`--cores N`即为每核重复创建同EID endpoint，
+  各核句柄挂在独立endpoint上、队列物理隔离；若多核共用一个endpoint（v4.1做法），两核
+  `batch_commit`会从同一SQ槽位起写互相覆盖WQE，表现为读校验静默丢数据且所有API返回成功。
 - 读为拉取语义，数据落地依赖完成通知：`drain`返回成功后才可回读本端接收缓冲区，否则可能读到未完成的旧数据。
 - wall时延由host侧event测量（仅kernel执行窗口）；分段cycles由kernel侧`GetSystemCycle`采集、
   PipeBarrier夹取，仅用于阶段间相对比较，不换算绝对时间。

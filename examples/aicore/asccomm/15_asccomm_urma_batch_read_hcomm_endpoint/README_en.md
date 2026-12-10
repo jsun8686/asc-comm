@@ -48,6 +48,12 @@ stability of reusing one multi-channel handle across rounds; `--verify` enables 
 read-back verification, printing round, source rank and offset on mismatch.
 To rule out stale data, `--verify` also zeroes the local receive slices before every round, so only data
 actually read back in the current round can pass.
+With `--cores N`, the host repeatedly creates one independent endpoint per core from the same
+EndpointDesc (same EID): in hcomm the JettyContext is private to each endpoint object and all
+channels created on one endpoint share that single Jetty submission queue (SQ/CQ), so per-core
+queue isolation is only achievable through per-core endpoints (the earlier v4.1 scheme of per-core
+handles on a single endpoint let concurrent cores overwrite each other's WQEs on the shared SQ;
+see Notes).
 
 ### Sample Specifications
 
@@ -57,6 +63,7 @@ actually read back in the current round can pass.
 | Link setup | Raw hcomm: EndpointCreate + MemReg/Export/Import + HcommChannelDesc + make_multi_channel_handle(EndpointHandle) |
 | API call mode | `make_batch_handle`/`get_handle_ref`/`batch_commit`/`drain` inside the AIV kernel |
 | Test scale | `--repeats N` rounds, default 1 |
+| Concurrent cores | `--cores N` sets the kernel blockDim; every core issues all channels. The host creates one independent endpoint per core from the same EndpointDesc (same EID; each endpoint owns a dedicated Jetty, so SQ/CQ are physically isolated) and builds one multi-channel handle on it; every core has its own batch handle/commit/drain, default 1 |
 | Latency statistics | Per-round wall latency (host event) and issue/commit/drain cycles (kernel `GetSystemCycle`), avg/min/max |
 | Data verification | `--verify` enables per-round read-back verification, off by default |
 | Supported rank count | 2 to 16, no more than available NPUs on the host |
@@ -67,15 +74,17 @@ actually read back in the current round can pass.
    ranks synchronize over the TCP control channel (`examples/aicore/utils/rank_sync.h`).
 2. After ACL initialization, each rank resolves its physical device ID and super-pod location
    fields (phy/sdid/server/superPod), parses its EID from hccl_rootinfo.json by device ID
-   (`--eid` overrides), fills the EndpointDesc, and creates its local Endpoint via
-   `HcommEndpointCreate`.
-3. Each rank allocates the communication buffer, fills local data, registers the buffer via
-   `HcommMemReg`, and exports the memDesc via `HcommMemExport`; an allgather over the control
-   channel exchanges the EndpointDesc and memDesc of all ranks (the allgather also acts as the
-   data-ready sync point).
-4. Each rank imports every peer's memory via `HcommMemImport`, fills channel descriptors in
-   ascending rank order (role by rank order, same port on both ends, channel name derived from
-   the rank pair), and calls the EndpointHandle overload of `asc::make_multi_channel_handle`,
+   (`--eid` overrides), and fills the EndpointDesc.
+3. Each rank allocates the communication buffer and fills local data; with `--cores N` it creates
+   one independent endpoint per core from the same EndpointDesc (same EID, dedicated Jetty each),
+   registers the buffer on every endpoint via `HcommMemReg` (the process-level MR is reused across
+   endpoints), and exports the memDesc via `HcommMemExport`; an allgather over the control channel
+   exchanges the per-core EndpointDesc/memDesc of all ranks, laid out as `[rank*cores + g]`
+   (the allgather also acts as the data-ready sync point).
+4. Each rank imports every peer's memory per (peer, core group) via `HcommMemImport`, fills
+   channel descriptors in ascending rank order (role by rank order, same port on both ends,
+   channel name derived from the rank pair plus core group), and creates the multi-channel handle
+   of core group g on its own independent endpoint via `asc::make_multi_channel_handle`,
    which internally creates the shared-queue channels, waits for readiness, and builds the
    device-side entity.
 5. Rank 0 launches the kernel round by round: builds the batch handle, adds one read task
@@ -170,6 +179,14 @@ sample supports only NPU execution mode.
 - Channel roles are assigned by rank order (lower rank SERVER listening, higher rank CLIENT);
   the port is offset by rank pair (`base+i*16+j`, identical on both ends) and channels are matched
   by channelName; `--hcomm-port` is the base port, keep the whole range free.
+- **Multi-core concurrency requires one endpoint per core**: in hcomm, all channels created on the
+  same endpoint share that endpoint's single Jetty submission queue (SQ/CQ), and concurrent use of
+  channels sharing a Jetty is not supported (the `HcommChannelCreateWithConfig` constraint states
+  that channels sharing a Jetty must be called serially by the caller). This sample's `--cores N`
+  therefore creates one same-EID endpoint per core so every core's handle sits on its own,
+  physically isolated queue. Sharing one endpoint across cores (the earlier v4.1 approach) makes
+  concurrent `batch_commit` calls overwrite each other's WQEs from the same SQ slot, which shows
+  up as silently missing data in verification while every API returns success.
 - Read is pull-based: data lands only after completion notification. Read back the local receive
   buffer only after `drain` succeeds, otherwise stale or incomplete data may be observed.
 - Wall latency is measured by host events (kernel window only); per-phase cycles are collected
