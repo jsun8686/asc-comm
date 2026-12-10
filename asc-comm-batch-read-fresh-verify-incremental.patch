@@ -1,0 +1,114 @@
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md
+index 797773e..6be9012 100644
+--- a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md
+@@ -34,6 +34,7 @@ rank 0通过批量读接口同时从其他所有rank的发送缓冲区拉取数
+ 打包为一个batch handle，通过一次`batch_commit`统一下发，减少提交次数；读任务依赖完成通知，必须通过
+ `drain`等待整批任务完成后才能回读接收缓冲区。rank 0可按`--repeats N`连续下发N轮，验证同一多通道
+ 句柄多轮复用的稳定性；`--verify`开启逐轮回读校验，校验失败打印组号、轮次、数据来源rank与偏移。
++为排除残留数据干扰，`--verify`模式下每轮下发前清零本端接收区分片，只有本轮真正读回的数据才能通过校验。
+ 
+ ### 样例规格
+ 
+@@ -129,3 +130,4 @@ rank 0通过批量读接口同时从其他所有rank的发送缓冲区拉取数
+ - wall时延由host侧event测量（仅kernel执行窗口）；分段cycles由kernel侧`GetSystemCycle`采集、
+   PipeBarrier夹取，仅用于阶段间相对比较，不换算绝对时间。
+ - `--verify`未开启时不做数据回读校验，时延结果不含D2H开销；功能正确性验证等价于`--repeats 1 --verify`。
++- `--verify`模式下每轮下发前清零本端接收区分片（同步memset，在计时窗口外）；关闭校验时不做清零，时延测量不受干扰。
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md
+index f4315d6..e9ab4cf 100644
+--- a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md
+@@ -34,6 +34,8 @@ Rank 0 pulls data segments from the send buffers of all other ranks into its loc
+ one batch handle and issues them through a single `batch_commit`, reducing the number of submissions. Read tasks rely on completion notifications: `drain` must wait for the whole batch to
+ complete before rank 0 reads back the receive buffer. Rank 0 can issue `--repeats N` consecutive rounds to validate the stability of multi-round reuse of the same multi-channel handle; `--verify`
+ enables per-round read-back verification, printing the group index, round index, source rank, and offset on mismatch.
++To rule out stale data, `--verify` also zeroes the local receive slices before every round, so only data
++actually read back in the current round can pass.
+ 
+ ### Sample Specifications
+ 
+@@ -127,3 +129,5 @@ Follow the steps below in the root directory of this sample to compile and run i
+ - Read is a pull operation whose data landing relies on completion notifications: read back the local receive buffer only after `drain` succeeds, otherwise stale data may be read.
+ - The wall latency is measured by host-side events (kernel execution window only); per-phase cycles are collected by `GetSystemCycle` in the kernel between `PipeBarrier`s and are intended for relative comparison between phases, not absolute time.
+ - Without `--verify`, no data read-back verification is performed and the latency result excludes D2H overhead; functional validation is equivalent to `--repeats 1 --verify`.
++- With `--verify`, the local receive slices are zeroed before every round (synchronous memset, outside the
++  timed window); when verification is off, no zeroing is performed so latency measurement is not perturbed.
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc
+index a243b5d..35d2f02 100644
+--- a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc
+@@ -351,6 +351,15 @@ int32_t run_group_kernel_rounds(
+         EXAMPLES_CHECK(
+             aclrtMemcpy(resources.device_context, sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE),
+             ACL_SUCCESS, resources.rank);
++        if (verify) {
++            // 新鲜性校验：每轮下发前清零本分组接收区分片，校验只认本轮落地数据，
++            // 上一轮残留数据无法蒙混；memset为同步接口且在start event之前，不计入wall窗口。
++            EXAMPLES_CHECK(
++                aclrtMemset(
++                    reinterpret_cast<uint8_t*>(resources.device_buffer) + recv_base,
++                    group.peer_ranks.size() * DATA_SIZE, 0, group.peer_ranks.size() * DATA_SIZE),
++                ACL_SUCCESS, resources.rank);
++        }
+         // event夹在kernel前后测整轮wall时延；H2D的context同步拷贝不进窗口。
+         EXAMPLES_CHECK(aclrtRecordEvent(start_event, resources.stream), ACL_SUCCESS, resources.rank);
+         asccomm_batch_read_kernel<<<1U, nullptr, resources.stream>>>(resources.device_context);
+diff --git a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README.md b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README.md
+index 7012d30..0fd9a39 100644
+--- a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README.md
++++ b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README.md
+@@ -41,6 +41,7 @@ allgather交换后逐peer导入远端内存；随后按rank升序为每个peer
+ （rank小者为SERVER监听、大者为CLIENT连接，通道名由rank对对称生成），通过EndpointHandle
+ 重载创建共享Jetty多通道句柄。rank 0可按`--repeats N`连续下发N轮，验证同一多通道句柄多轮
+ 复用的稳定性；`--verify`开启逐轮回读校验，校验失败打印轮次、数据来源rank与偏移。
++为排除残留数据干扰，`--verify`模式下每轮下发前清零本端接收区分片，只有本轮真正读回的数据才能通过校验。
+ 
+ ### 样例规格
+ 
+@@ -155,3 +156,4 @@ allgather交换后逐peer导入远端内存；随后按rank升序为每个peer
+ - wall时延由host侧event测量（仅kernel执行窗口）；分段cycles由kernel侧`GetSystemCycle`采集、
+   PipeBarrier夹取，仅用于阶段间相对比较，不换算绝对时间。
+ - `--verify`未开启时不做数据回读校验，时延结果不含D2H开销；功能正确性验证等价于`--repeats 1 --verify`。
++- `--verify`模式下每轮下发前清零本端接收区分片（同步memset，在计时窗口外）；关闭校验时不做清零，时延测量不受干扰。
+diff --git a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md
+index 5fa13c3..910ec65 100644
+--- a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md
++++ b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md
+@@ -46,6 +46,8 @@ derived symmetrically from the rank pair) and creates the shared-Jetty multi-cha
+ the EndpointHandle overload. Rank 0 can issue N rounds controlled by `--repeats N` to verify the
+ stability of reusing one multi-channel handle across rounds; `--verify` enables per-round
+ read-back verification, printing round, source rank and offset on mismatch.
++To rule out stale data, `--verify` also zeroes the local receive slices before every round, so only data
++actually read back in the current round can pass.
+ 
+ ### Sample Specifications
+ 
+@@ -175,3 +177,6 @@ sample supports only NPU execution mode.
+   comparison only.
+ - Without `--verify`, no read-back verification is performed and the latency excludes D2H
+   overhead; functional validation is equivalent to `--repeats 1 --verify`.
++- With `--verify`, the local receive slices are zeroed before every round (synchronous memset,
++  outside the timed window); when verification is off, no zeroing is performed so latency
++  measurement is not perturbed.
+diff --git a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm.asc b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm.asc
+index b836d97..88e9f50 100644
+--- a/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm.asc
++++ b/examples/aicore/asccomm/15_asccomm_urma_batch_read_hcomm_endpoint/asccomm_batch_read_hcomm.asc
+@@ -582,6 +582,16 @@ int32_t run_kernel_rounds(
+         EXAMPLES_CHECK(
+             aclrtMemcpy(resources.device_context, sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE),
+             ACL_SUCCESS, resources.rank);
++        if (verify) {
++            // 新鲜性校验：每轮下发前清零本端接收区（recv_base起channel_num个分片），校验只认
++            // 本轮落地数据，上一轮残留数据无法蒙混；memset为同步接口且在start event之前，
++            // 不计入wall窗口。
++            EXAMPLES_CHECK(
++                aclrtMemset(
++                    reinterpret_cast<uint8_t*>(resources.device_buffer) + RECV_BASE_OFFSET,
++                    peer_ranks.size() * DATA_SIZE, 0, peer_ranks.size() * DATA_SIZE),
++                ACL_SUCCESS, resources.rank);
++        }
+         // event夹在kernel前后测整轮wall时延；H2D的context同步拷贝不进窗口。
+         EXAMPLES_CHECK(aclrtRecordEvent(start_event, resources.stream), ACL_SUCCESS, resources.rank);
+         asccomm_batch_read_hcomm_kernel<<<1U, nullptr, resources.stream>>>(resources.device_context);

@@ -1,0 +1,946 @@
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/CMakeLists.txt b/examples/aicore/asccomm/14_asccomm_urma_batch_read/CMakeLists.txt
+new file mode 100644
+index 0000000..c460836
+--- /dev/null
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/CMakeLists.txt
+@@ -0,0 +1,55 @@
++# ----------------------------------------------------------------------------------------------------------
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++# ----------------------------------------------------------------------------------------------------------
++
++cmake_minimum_required(VERSION 3.16)
++
++set(CMAKE_ASC_ARCHITECTURES "dav-3510" CACHE STRING "NPU architecture: dav-3510")
++
++find_package(ASC REQUIRED)
++project(asccomm_batch_read LANGUAGES ASC CXX)
++
++set_source_files_properties(asccomm_batch_read_kernel.cpp PROPERTIES LANGUAGE ASC)
++
++add_executable(asccomm_batch_read
++    asccomm_batch_read.asc
++    asccomm_batch_read_kernel.cpp
++)
++
++set_target_properties(asccomm_batch_read PROPERTIES
++    LINKER_LANGUAGE ASC
++)
++
++target_include_directories(asccomm_batch_read PRIVATE
++    # asc::asccomm头文件在CANN 9.3.0正式toolkit才随包发布；本地由asc-comm仓库拼出的
++    # toolkit风格头文件树（见README"编译运行"）提供beta.1环境下的编译依赖。
++    /home/jsun/asc-extra/asc/include/comm_api/aicore
++    ${CMAKE_CURRENT_SOURCE_DIR}
++    ${CMAKE_CURRENT_SOURCE_DIR}/../..
++    $ENV{ASCEND_HOME_PATH}/asc/include/comm_api/aicore
++    $ENV{ASCEND_HOME_PATH}/asc/include/comm_api
++    $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc
++    $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/include
++    $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/include/hcomm
++)
++
++target_link_directories(asccomm_batch_read PRIVATE
++    $ENV{ASCEND_HOME_PATH}/lib64
++    $ENV{ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/lib64
++)
++
++target_link_libraries(asccomm_batch_read PRIVATE
++    hcomm
++    hccl
++    dl
++)
++
++target_compile_options(asccomm_batch_read PRIVATE
++    $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=${CMAKE_ASC_ARCHITECTURES}>
++)
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md
+new file mode 100644
+index 0000000..e855083
+--- /dev/null
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md
+@@ -0,0 +1,114 @@
++# CommRW Batch Read样例
++
++## 概述
++
++本样例演示如何使用CommRW批量读接口，在单机多卡环境中由rank 0从其他rank批量拉取数据。多个URMA
++Channel共享同一个Jetty，通过`make_batch_handle`、`get_handle_ref`、`batch_commit`和`drain`批量提交
++跨peer读任务。程序由各rank准备待发送数据，rank 0提交一批读操作并等待完成，随后校验拉取到的数据，
++主进程最后汇总所有rank的执行结果。
++
++## 本样例支持的产品及CANN软件版本
++
++| 产品 | CANN软件版本 |
++| --- | --- |
++| Ascend 950PR&950DT系列产品 | >= CANN 9.3.0 |
++
++## 目录结构介绍
++
++```text
++14_asccomm_urma_batch_read
++├── CMakeLists.txt               // 编译工程文件
++├── asccomm_batch_read.asc        // Host侧资源准备与Kernel调用
++├── asccomm_batch_read_kernel.cpp // AIV Kernel侧批量读调用
++├── asccomm_batch_read_def.h      // Host与Kernel共享定义
++├── README.md                    // 中文样例说明
++└── README_en.md                 // 英文样例说明
++```
++
++## 样例描述
++
++### 功能说明
++
++rank 0通过批量读接口同时从其他所有rank的发送缓冲区拉取数据到本端接收缓冲区。批量提交将多个读任务
++打包为一个batch handle，通过一次`batch_commit`统一下发，减少提交次数；读任务依赖完成通知，必须通过
++`drain`等待整批任务完成后，rank 0才能回读接收缓冲区并校验数据是否与各peer的发送数据一致。
++
++### 样例规格
++
++| 项目 | 说明 |
++| --- | --- |
++| 通信模式 | rank 0从其他所有rank的一对多批量读 |
++| 调用方式 | AIV Kernel内`make_batch_handle`/`get_handle_ref`/`batch_commit`/`drain` |
++| 数据校验 | rank 0校验拉取到的数据 |
++| 支持rank数 | 2至16，且不超过本机可用NPU数量 |
++
++### 实现流程
++
++1. 可执行文件直接拉起全部rank进程（进程内fork，参见`examples/aicore/utils/process_manager.h`）；
++   rank间通过命令行指定的TCP控制通道（`examples/aicore/utils/rank_sync.h`）交换root info并
++   创建通信域，各rank准备本端待发送数据。
++2. 各rank注册通信内存并通过控制通道交换缓冲区地址，rank 0与每个peer建立共享Jetty的URMA Channel。
++3. Kernel侧构造batch handle，为每个peer填充一个读任务引用后统一`batch_commit`。
++4. `drain`等待整批任务完成。
++5. rank 0回读本端接收缓冲区并校验各peer分片数据，主进程汇总所有rank的执行结果。
++
++## 编译运行
++
++在本样例根目录下执行如下步骤，编译并运行样例。本样例仅支持NPU运行模式。
++
++- 配置环境变量
++
++  请根据当前环境上CANN开发套件包的安装方式配置环境变量。
++
++  ```bash
++  source ${install_path}/cann/set_env.sh
++  ```
++
++  > **说明：** `${install_path}`为CANN包安装目录，未指定安装目录时默认安装至`/usr/local/Ascend`。
++
++- 样例执行
++
++  在本样例目录下执行如下命令。可执行文件内部fork出全部rank进程，直接运行即可。
++
++  ```bash
++  mkdir -p build
++  cd build
++  cmake -DCMAKE_ASC_ARCHITECTURES=dav-3510 ..
++  make -j
++  ./asccomm_batch_read tcp://127.0.0.1:29624 <rank_num> [device_list]
++  ```
++
++- 启动参数说明
++
++  | 参数 | 默认值 | 说明 |
++  | --- | --- | --- |
++  | `<ip:port>` | 无默认 | rank 0监听的控制通道地址（`tcp://ip:port`格式），用于root info交换与Host侧barrier；并行运行多个实例时错开端口 |
++  | `<rank_num>` | 无默认 | 启动的rank数量，取值范围`2-16`，不能超过本机可用NPU数量 |
++  | `[device_list]` | rank i使用i号卡 | 逗号分隔的NPU卡号列表，按顺序绑定到rank 0..rank_num-1，如`0,2,4,6`；卡号个数必须与rank_num一致且不可重复 |
++
++- 编译选项说明
++
++  | 选项 | 可选值 | 说明 |
++  | --- | --- | --- |
++  | `CMAKE_ASC_RUN_MODE` | `npu`（默认） | 运行模式，本样例仅支持NPU运行 |
++  | `CMAKE_ASC_ARCHITECTURES` | `dav-3510` | NPU架构，对应Ascend 950PR&950DT系列产品 |
++
++- 执行结果
++
++  4卡运行成功时，rank 0输出每个peer分片的校验通过信息，主进程最终输出：
++
++  ```text
++  [rank 0] asccomm_batch_read | received and verified data from rank 1 | PASS
++  [rank 0] asccomm_batch_read | received and verified data from rank 2 | PASS
++  [rank 0] asccomm_batch_read | received and verified data from rank 3 | PASS
++  RESULT | Example=asccomm_batch_read | Status=PASS
++  ```
++
++  主进程输出`Status=FAIL`或任一rank报错时，表示本次批量读取或数据校验未通过。
++
++## 注意事项
++
++- 运行样例需要至少2张NPU；单卡环境仅支持编译验证。
++- rank数量不能超过本机可用NPU数量，且运行用户需具备设备访问权限。
++- 编译依赖CANN ASC CMake能力，并在链接阶段依赖CANN `hcomm`库。
++- 读为拉取语义，数据落地依赖完成通知：`drain`返回成功后才可回读本端接收缓冲区，否则可能读到未完成的旧数据。
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md
+new file mode 100644
+index 0000000..f39784c
+--- /dev/null
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md
+@@ -0,0 +1,114 @@
++# CommRW Batch Read Sample
++
++## Overview
++
++This sample demonstrates how to use the CommRW batch read API to pull data in batches from the other ranks into rank 0 in a single-host multi-NPU environment. Multiple URMA
++channels share one Jetty and submit cross-peer read tasks in batches through `make_batch_handle`, `get_handle_ref`, `batch_commit`, and
++`drain`. Each rank prepares the data to be sent; rank 0 submits a batch of read operations and waits for completion, then verifies the pulled data, and the parent
++process finally aggregates the results of all ranks.
++
++## Supported Products and CANN Software Versions
++
++| Product | CANN Software Version |
++| --- | --- |
++| Ascend 950PR&950DT products | >= CANN 9.3.0 |
++
++## Directory Structure
++
++```text
++14_asccomm_urma_batch_read
++├── CMakeLists.txt               // CMake build file
++├── asccomm_batch_read.asc        // Host resource setup and Kernel invocation
++├── asccomm_batch_read_kernel.cpp // Batch-read calls from the AIV Kernel
++├── asccomm_batch_read_def.h      // Definitions shared by Host and Kernel
++├── README.md                    // Chinese sample documentation
++└── README_en.md                 // English sample documentation
++```
++
++## Sample Description
++
++### Functionality Description
++
++Rank 0 pulls data segments from the send buffers of all other ranks into its local receive buffer at the same time through the batch read API. Batch submission packages multiple read tasks into
++one batch handle and issues them through a single `batch_commit`, reducing the number of submissions. Read tasks rely on completion notifications: `drain` must wait for the whole batch to
++complete before rank 0 reads back the receive buffer and verifies that the data is consistent with the data sent by each peer.
++
++### Sample Specifications
++
++| Item | Description |
++| --- | --- |
++| Communication Mode | One-to-many batch read from all other ranks into rank 0 |
++| Invocation Method | `make_batch_handle`/`get_handle_ref`/`batch_commit`/`drain` within the AIV Kernel |
++| Data Validation | Rank 0 verifies the pulled data |
++| Supported Rank Count | 2 to 16, not exceeding the number of available NPUs on the host |
++
++### Implementation Flow
++
++1. The executable directly launches all rank processes (in-process fork, see `examples/aicore/utils/process_manager.h`);
++   ranks exchange root info through the TCP control channel specified on the command line (`examples/aicore/utils/rank_sync.h`) and
++   create the communication domain, and each rank prepares the local data to be sent.
++2. Each rank registers the communication memory and exchanges buffer addresses through the control channel. Rank 0 establishes a URMA channel that shares the Jetty with each peer.
++3. The Kernel side constructs a batch handle, fills in a read task reference for each peer, and then issues a single `batch_commit`.
++4. `drain` waits for the whole batch of tasks to complete.
++5. Rank 0 reads back the local receive buffer and verifies each peer's data segment, and the parent process aggregates the results of all ranks.
++
++## Compilation and Execution
++
++Follow the steps below in the root directory of this sample to compile and run it. This sample only supports NPU execution mode.
++
++- Configure environment variables
++
++  Configure the environment variables according to the installation method of the CANN development kit on your current environment.
++
++  ```bash
++  source ${install_path}/cann/set_env.sh
++  ```
++
++  > **Note:** `${install_path}` is the CANN package installation directory. If not specified, it defaults to `/usr/local/Ascend`.
++
++- Run the sample
++
++  Execute the following commands in the sample directory. The executable internally forks all rank processes, so it can be run directly:
++
++  ```bash
++  mkdir -p build
++  cd build
++  cmake -DCMAKE_ASC_ARCHITECTURES=dav-3510 ..
++  make -j
++  ./asccomm_batch_read tcp://127.0.0.1:29624 <rank_num> [device_list]
++  ```
++
++- Launch parameter description
++
++  | Parameter | Default | Description |
++  | --- | --- | --- |
++  | `<ip:port>` | None | Control channel address (`tcp://ip:port` format) that rank 0 listens on, used for root info exchange and Host-side barriers; use different ports when running multiple instances in parallel |
++  | `<rank_num>` | None | Number of ranks to launch, ranging from 2 to 16, and must not exceed the number of available NPUs on the host |
++  | `[device_list]` | rank i uses device i | Comma-separated NPU ids bound to rank 0..rank_num-1 in order, e.g. `0,2,4,6`; the count must equal rank_num and ids must not repeat |
++
++- Build options description
++
++  | Option | Allowed Values | Description |
++  | --- | --- | --- |
++  | `CMAKE_ASC_RUN_MODE` | `npu` (default) | Execution mode; this sample only supports NPU execution |
++  | `CMAKE_ASC_ARCHITECTURES` | `dav-3510` | NPU architecture, corresponding to Ascend 950PR&950DT products |
++
++- Expected output
++
++  After a successful four-rank run, rank 0 prints a verification-passed message for each peer segment, and the parent process finally outputs:
++
++  ```text
++  [rank 0] asccomm_batch_read | received and verified data from rank 1 | PASS
++  [rank 0] asccomm_batch_read | received and verified data from rank 2 | PASS
++  [rank 0] asccomm_batch_read | received and verified data from rank 3 | PASS
++  RESULT | Example=asccomm_batch_read | Status=PASS
++  ```
++
++  When the parent process prints `Status=FAIL` or any rank reports an error, the batch read or data verification has not completed successfully.
++
++## Notes
++
++- Running the sample requires at least 2 NPUs; a single-card environment only supports compilation verification.
++- The rank count must not exceed the number of available NPUs on the host, and the running user must have device access permission.
++- Compilation depends on the CANN ASC CMake capability and links the CANN `hcomm` library at the link stage.
++- Read is a pull operation whose data landing relies on completion notifications: read back the local receive buffer only after `drain` succeeds, otherwise stale data may be read.
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc
+new file mode 100644
+index 0000000..b116c92
+--- /dev/null
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc
+@@ -0,0 +1,478 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <signal.h>
++#include <bits/stdc++.h>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "acl/acl.h"
++#include "hccl/hccl_res.h"
++#include "hccl/hccl.h"
++#include "hccl/hccl_comm.h"
++#include "hccl/hccl_rank_graph.h"
++#include "asccomm/asccomm_host.h"
++#include "kernel_operator.h"
++
++#include "utils/check.h"
++#include "utils/hccl_comm_init.h"
++#include "utils/process_manager.h"
++#include "utils/rank_sync.h"
++#include "utils/arg_parser.h"
++#include "utils/hccl_channel_util.h"
++
++#include "asccomm_batch_read_def.h"
++
++extern "C" __vector__ __global__ __aicore__ void asccomm_batch_read_kernel(GM_ADDR context);
++
++namespace {
++
++// 本样例host侧同步点的tag：地址allgather与kernel前后两个barrier。
++constexpr uint32_t TAG_BUFFERS = examples::TAG_USER_BASE;
++constexpr uint32_t TAG_CHANNELS_READY = examples::TAG_USER_BASE + 1U;
++constexpr uint32_t TAG_KERNEL_DONE = examples::TAG_USER_BASE + 2U;
++
++using namespace asccomm_batch_read_example;
++
++constexpr int32_t SUCCESS = 0;
++constexpr int32_t FAILURE = 1;
++constexpr int64_t SOCKET_TIMEOUT_SECONDS = 60;
++
++// 按本端endpoint分组的peer集合：组内共享一条多通道提交队列。
++struct endpoint_group {
++    EndpointDesc local_endpoint{};               // 组内共享的本端endpoint
++    std::vector<uint32_t> peer_ranks;            // 组内对端rank列表
++    std::vector<HcclChannelDesc> channel_descs;  // 组内各peer的channel描述
++    asc::multi_channel_handle multi_channel{0U}; // 组的多通道句柄
++};
++
++// 单rank的运行期资源，析构时按申请逆序自动释放。
++struct rank_resources {
++    rank_resources() = default;
++
++    ~rank_resources()
++    {
++        if (comm != nullptr) {
++            (void)HcclCommDestroy(comm);
++        }
++        if (device_context != nullptr) {
++            (void)aclrtFree(device_context);
++        }
++        if (device_buffer != nullptr) {
++            (void)aclrtFree(device_buffer);
++        }
++        if (stream != nullptr) {
++            (void)aclrtDestroyStream(stream);
++        }
++        if (device_set) {
++            (void)aclrtResetDevice(static_cast<int32_t>(device_id));
++        }
++        if (acl_initialized) {
++            (void)aclFinalize();
++        }
++    }
++
++    rank_resources(const rank_resources&) = delete;
++    rank_resources& operator=(const rank_resources&) = delete;
++
++    uint32_t rank{0U};                 // 当前rankId
++    uint32_t rank_num{0U};             // rank总数
++    uint32_t device_id{0U};            // 本rank绑定的NPU卡号
++    bool acl_initialized{false};       // ACL初始化标志
++    bool device_set{false};            // 设备绑定标志
++    aclrtStream stream{nullptr};       // 执行流
++    HcclComm comm{nullptr};            // 通信域
++    void* device_buffer{nullptr};      // 通信buffer
++    uint8_t* device_context{nullptr};  // kernel上下文device副本
++    HcclMemHandle mem_handle{nullptr}; // 注册内存句柄
++};
++
++// 通信buffer大小：接收基址 + rank_num个分片。
++uint64_t get_comm_buffer_size(uint32_t rank_num)
++{
++    return RECV_BASE_OFFSET + static_cast<uint64_t>(rank_num) * DATA_SIZE;
++}
++
++uint8_t get_data_value(uint32_t rank, uint32_t offset) { return static_cast<uint8_t>(rank * 53U + offset); }
++
++// 按rank填充本端分片数据（第0字节为rank_id，其余递增）。
++void fill_source_data(std::vector<uint8_t>& buffer, uint32_t rank)
++{
++    for (uint32_t offset = 0U; offset < DATA_SIZE; ++offset) {
++        buffer[SEND_OFFSET + offset] = get_data_value(rank, offset);
++    }
++}
++
++// 解析逗号分隔的卡号列表（如"0,2,4,6"）：要求恰好rank_num个卡号且互不重复。
++bool parse_device_list(const char* text, uint32_t rank_num, std::vector<uint32_t>& device_list)
++{
++    device_list.clear();
++    const char* cursor = text;
++    while (cursor != nullptr && *cursor != '\0') {
++        const char* comma = std::strchr(cursor, ',');
++        const size_t len = comma == nullptr ? std::strlen(cursor) : static_cast<size_t>(comma - cursor);
++        std::string token(cursor, len);
++        uint32_t device_id = 0U;
++        if (!examples::parse_uint32(token.c_str(), device_id, 0U)) {
++            std::fprintf(stderr, "invalid device id: %s\n", token.c_str());
++            return false;
++        }
++        device_list.push_back(device_id);
++        cursor = comma == nullptr ? nullptr : comma + 1;
++    }
++    if (device_list.size() != rank_num) {
++        std::fprintf(
++            stderr, "device list size %zu does not match rank_size %u\n", device_list.size(), rank_num);
++        return false;
++    }
++    for (size_t i = 0U; i < device_list.size(); ++i) {
++        for (size_t j = i + 1U; j < device_list.size(); ++j) {
++            if (device_list[i] == device_list[j]) {
++                std::fprintf(stderr, "duplicate device id: %u\n", device_list[i]);
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++// kernel错误码 -> 可读信息。
++const char* get_kernel_error(kernel_result result)
++{
++    switch (result) {
++        case KERNEL_READ_FAILED:
++            return "read_nbi failed";
++        case KERNEL_COMMIT_FAILED:
++            return "batch_commit failed";
++        case KERNEL_DRAIN_FAILED:
++            return "drain failed";
++        default:
++            return "unknown kernel error";
++    }
++}
++
++// 初始化ACL并创建stream。
++int32_t init_acl(rank_resources& resources)
++{
++    EXAMPLES_CHECK(aclInit(nullptr), ACL_SUCCESS, resources.rank);
++    resources.acl_initialized = true;
++
++    uint32_t device_count = 0U;
++    EXAMPLES_CHECK(aclrtGetDeviceCount(&device_count), ACL_SUCCESS, resources.rank);
++    if (device_count < resources.rank_num) {
++        std::fprintf(
++            stderr, "[ERROR] rank %u: %u devices are required, found %u\n", resources.rank, resources.rank_num,
++            device_count);
++        return FAILURE;
++    }
++    EXAMPLES_CHECK(aclrtSetDevice(static_cast<int32_t>(resources.device_id)), ACL_SUCCESS, resources.rank);
++    resources.device_set = true;
++    std::printf("[rank %u] bind device %u\n", resources.rank, resources.device_id);
++    EXAMPLES_CHECK(aclrtCreateStream(&resources.stream), ACL_SUCCESS, resources.rank);
++    return SUCCESS;
++}
++
++// 创建通信域：root info经控制通道allgather对齐，经HcclCommConfig设置hcclWorldRankID。
++int32_t init_communicator(rank_resources& resources, examples::rank_sync_context& sync)
++{
++    HcclCommConfig config{};
++    HcclCommConfigInit(&config);
++    config.hcclWorldRankID = resources.rank;
++    EXAMPLES_CHECK(
++        examples::init_comm_by_root_info_config(sync, &config, &resources.comm), HCCL_SUCCESS, resources.rank);
++    return SUCCESS;
++}
++
++// 分配通信buffer、按tag注册，并经allgather交换各rank的buffer地址。
++int32_t prepare_memory(
++    rank_resources& resources, examples::rank_sync_context& sync, std::vector<uint64_t>& remote_buffers)
++{
++    const uint64_t comm_buffer_size = get_comm_buffer_size(resources.rank_num);
++    EXAMPLES_CHECK(
++        aclrtMalloc(&resources.device_buffer, comm_buffer_size, ACL_MEM_MALLOC_HUGE_FIRST), ACL_SUCCESS,
++        resources.rank);
++    EXAMPLES_CHECK(
++        aclrtMalloc(
++            reinterpret_cast<void**>(&resources.device_context), sizeof(batch_context), ACL_MEM_MALLOC_HUGE_FIRST),
++        ACL_SUCCESS, resources.rank);
++
++    std::vector<uint8_t> host_buffer(static_cast<size_t>(comm_buffer_size), 0U);
++    fill_source_data(host_buffer, resources.rank);
++    EXAMPLES_CHECK(
++        aclrtMemcpy(
++            resources.device_buffer, comm_buffer_size, host_buffer.data(), comm_buffer_size, ACL_MEMCPY_HOST_TO_DEVICE),
++        ACL_SUCCESS, resources.rank);
++
++    CommMem memory{};
++    memory.type = COMM_MEM_TYPE_DEVICE;
++    memory.addr = resources.device_buffer;
++    memory.size = comm_buffer_size;
++    EXAMPLES_CHECK(
++        HcclCommMemReg(resources.comm, MEMORY_TAG, &memory, &resources.mem_handle), HCCL_SUCCESS, resources.rank);
++
++    // 各rank上报本端buffer地址，allgather后所有rank都拿到全表。
++    const uint64_t local_buffer = reinterpret_cast<uint64_t>(resources.device_buffer);
++    remote_buffers.resize(resources.rank_num);
++    if (!sync.allgather(TAG_BUFFERS, &local_buffer, sizeof(local_buffer), remote_buffers.data())) {
++        std::fprintf(stderr, "[ERROR] rank %u: buffer address allgather failed\n", resources.rank);
++        return FAILURE;
++    }
++    for (uint32_t rank = 0U; rank < resources.rank_num; ++rank) {
++        if (remote_buffers[rank] == 0U) {
++            std::fprintf(stderr, "[ERROR] rank %u: received null buffer for rank %u\n", resources.rank, rank);
++            return FAILURE;
++        }
++    }
++    return SUCCESS;
++}
++
++// 比较两个endpoint描述的原始字段是否一致（用于peer按本端endpoint分组）。
++bool has_same_raws(const EndpointDesc& lhs, const EndpointDesc& rhs)
++{
++    return std::memcmp(lhs.commAddr.raws, rhs.commAddr.raws, sizeof(lhs.commAddr.raws)) == 0;
++}
++
++endpoint_group& find_or_add_group(const EndpointDesc& local_endpoint, std::vector<endpoint_group>& groups)
++{
++    for (endpoint_group& group : groups) {
++        if (has_same_raws(group.local_endpoint, local_endpoint)) {
++            return group;
++        }
++    }
++    groups.push_back(endpoint_group{});
++    groups.back().local_endpoint = local_endpoint;
++    return groups.back();
++}
++
++// 将peer的channel描述加入其本端endpoint对应的分组。
++int32_t add_peer_to_group(
++    rank_resources& resources, uint32_t peer_rank, const HcclChannelDesc& desc, std::vector<endpoint_group>& groups)
++{
++    endpoint_group& group = find_or_add_group(desc.localEndpoint, groups);
++    group.peer_ranks.push_back(peer_rank);
++    group.channel_descs.push_back(desc);
++    return SUCCESS;
++}
++
++// 与各peer建链并按本端endpoint分组。
++int32_t build_endpoint_groups(rank_resources& resources, std::vector<endpoint_group>& groups)
++{
++    std::vector<uint32_t> peer_ranks;
++    if (resources.rank == 0U) {
++        for (uint32_t peer_rank = 1U; peer_rank < resources.rank_num; ++peer_rank) {
++            peer_ranks.push_back(peer_rank);
++        }
++    } else {
++        peer_ranks.push_back(0U);
++    }
++
++    for (uint32_t peer_rank : peer_ranks) {
++        // 与对端建链并填充channel描述，随后按本端endpoint将peer分入同一通道组。
++        HcclChannelDesc desc{};
++        EXAMPLES_CHECK(
++            examples::find_channel_desc(
++                resources.comm, resources.rank, peer_rank, COMM_PROTOCOL_UB_CTP, &resources.mem_handle, 1U, desc),
++            HCCL_SUCCESS, resources.rank);
++        EXAMPLES_CHECK(add_peer_to_group(resources, peer_rank, desc, groups), SUCCESS, resources.rank);
++    }
++    return SUCCESS;
++}
++
++// 为每个分组创建多通道句柄（组内共享提交队列）。
++int32_t create_multi_channel_handles(rank_resources& resources, std::vector<endpoint_group>& groups)
++{
++    // 采用通信域重载创建多通道句柄：通道资源随通信域销毁自动释放；
++    // 同一本端endpoint的peer分入同一组，组内共享提交队列。
++    for (size_t group_index = 0U; group_index < groups.size(); ++group_index) {
++        endpoint_group& group = groups[group_index];
++        const std::string shared_queue_tag = std::string(SHARED_QUEUE_TAG_PREFIX) + "_" +
++                                             std::to_string(resources.rank) + "_" + std::to_string(group_index);
++        EXAMPLES_CHECK(
++            asc::make_multi_channel_handle(
++                resources.comm, shared_queue_tag.c_str(), group.channel_descs.data(),
++                static_cast<uint32_t>(group.channel_descs.size()), &group.multi_channel),
++            HCCL_SUCCESS, resources.rank);
++        std::printf(
++            "[rank %u] endpoint group %zu has %zu peer(s)\n", resources.rank, group_index, group.peer_ranks.size());
++    }
++    return SUCCESS;
++}
++
++// 单分组批量读：绑定多通道批量句柄，逐逻辑通道下发读任务，统一提交并drain。
++int32_t run_group_kernel(
++    rank_resources& resources, const endpoint_group& group, const std::vector<uint64_t>& remote_buffers,
++    uint64_t recv_base)
++{
++    if (group.peer_ranks.empty() || group.peer_ranks.size() > MAX_CHANNEL_NUM) {
++        return FAILURE;
++    }
++
++    batch_context context{};
++    context.multi_channel = group.multi_channel;
++    context.local_buffer = reinterpret_cast<uint64_t>(resources.device_buffer);
++    context.recv_base = recv_base;
++    context.channel_num = static_cast<uint32_t>(group.peer_ranks.size());
++    context.result = KERNEL_SUCCESS;
++    context.asccomm_result = 0;
++    for (size_t channel_index = 0U; channel_index < group.peer_ranks.size(); ++channel_index) {
++        context.remote_buffers[channel_index] = remote_buffers[group.peer_ranks[channel_index]];
++    }
++
++    EXAMPLES_CHECK(
++        aclrtMemcpy(resources.device_context, sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE),
++        ACL_SUCCESS, resources.rank);
++    asccomm_batch_read_kernel<<<1U, nullptr, resources.stream>>>(resources.device_context);
++    EXAMPLES_CHECK(aclrtSynchronizeStream(resources.stream), ACL_SUCCESS, resources.rank);
++    EXAMPLES_CHECK(
++        aclrtMemcpy(&context, sizeof(context), resources.device_context, sizeof(context), ACL_MEMCPY_DEVICE_TO_HOST),
++        ACL_SUCCESS, resources.rank);
++    if (context.result != KERNEL_SUCCESS) {
++        std::fprintf(
++            stderr, "[ERROR] rank %u: %s, asccomm ret=%d\n", resources.rank, get_kernel_error(context.result),
++            context.asccomm_result);
++        return FAILURE;
++    }
++    return SUCCESS;
++}
++
++// 回读通信buffer，校验收到的全部分片数据。
++int32_t validate_results(const rank_resources& resources, const std::vector<endpoint_group>& groups)
++{
++    const uint64_t comm_buffer_size = get_comm_buffer_size(resources.rank_num);
++    std::vector<uint8_t> host_buffer(static_cast<size_t>(comm_buffer_size), 0U);
++    EXAMPLES_CHECK(
++        aclrtMemcpy(
++            host_buffer.data(), comm_buffer_size, resources.device_buffer, comm_buffer_size, ACL_MEMCPY_DEVICE_TO_HOST),
++        ACL_SUCCESS, resources.rank);
++
++    uint64_t recv_base = RECV_BASE_OFFSET;
++    for (const endpoint_group& group : groups) {
++        for (size_t channel_index = 0U; channel_index < group.peer_ranks.size(); ++channel_index) {
++            const uint32_t peer_rank = group.peer_ranks[channel_index];
++            const uint64_t slice_offset = recv_base + channel_index * DATA_SIZE;
++            for (uint32_t offset = 0U; offset < DATA_SIZE; ++offset) {
++                uint8_t actual = host_buffer[slice_offset + offset];
++                uint8_t expected = get_data_value(peer_rank, offset);
++                if (actual != expected) {
++                    std::fprintf(
++                        stderr,
++                        "[ERROR] rank %u: data from rank %u mismatch at %u, actual=0x%02x, expected=0x%02x\n",
++                        resources.rank, peer_rank, offset, actual, expected);
++                    return FAILURE;
++                }
++            }
++            std::printf(
++                "[rank %u] asccomm_batch_read | received and verified data from rank %u | PASS\n", resources.rank,
++                peer_rank);
++        }
++        recv_base += group.peer_ranks.size() * DATA_SIZE;
++    }
++    return SUCCESS;
++}
++
++// rank入口函数，由process_group在每个子进程中调用；返回值即进程退出码。
++int32_t run_rank(uint32_t rank, uint32_t rank_num, uint32_t device_id, const std::string& ctrl_endpoint)
++{
++    rank_resources resources{};
++    resources.rank = rank;
++    resources.rank_num = rank_num;
++    resources.device_id = device_id;
++
++    examples::rank_sync_context sync = rank == 0U ?
++                                           examples::rank_sync_context::make_listen(ctrl_endpoint, rank_num) :
++                                           examples::rank_sync_context::make_connect(rank, rank_num, ctrl_endpoint);
++    if (!sync.ok()) {
++        std::fprintf(stderr, "[ERROR] rank %u: control channel setup failed\n", rank);
++        return FAILURE;
++    }
++
++    // 初始化ACL并创建stream。
++    EXAMPLES_CHECK(init_acl(resources), SUCCESS, rank);
++    // 创建通信域。
++    EXAMPLES_CHECK(init_communicator(resources, sync), SUCCESS, rank);
++
++    std::vector<uint64_t> remote_buffers;
++    // 分配通信buffer、按tag注册，并经allgather交换各rank的buffer地址。
++    EXAMPLES_CHECK(prepare_memory(resources, sync, remote_buffers), SUCCESS, rank);
++
++    std::vector<endpoint_group> groups;
++    EXAMPLES_CHECK(build_endpoint_groups(resources, groups), SUCCESS, rank);
++    // 为每个分组创建多通道句柄（组内共享提交队列）。
++    EXAMPLES_CHECK(create_multi_channel_handles(resources, groups), SUCCESS, rank);
++
++    // 全体通道建好后再下发kernel：kernel读对端内存表，建链未完成时读到的是空表。
++    if (!sync.barrier(TAG_CHANNELS_READY)) {
++        std::fprintf(stderr, "[ERROR] rank %u: channels-ready barrier failed\n", rank);
++        return FAILURE;
++    }
++    if (rank == 0U) {
++        // rank 0逐分组批量下发跨peer读任务；接收区分片按组连续排布，组间不重叠。
++        uint64_t recv_base = RECV_BASE_OFFSET;
++        for (const endpoint_group& group : groups) {
++            EXAMPLES_CHECK(run_group_kernel(resources, group, remote_buffers, recv_base), SUCCESS, rank);
++            recv_base += group.peer_ranks.size() * DATA_SIZE;
++        }
++    }
++    // rank 0的读全部落地并完成校验前，peer侧保持进程存活；kernel-done barrier保证对端
++    // channel建链等资源在rank 0读完成前不被提前释放。
++    if (!sync.barrier(TAG_KERNEL_DONE)) {
++        std::fprintf(stderr, "[ERROR] rank %u: kernel-done barrier failed\n", rank);
++        return FAILURE;
++    }
++    return rank == 0U ? validate_results(resources, groups) : SUCCESS;
++}
++} // namespace
++
++// 父进程：解析命令行，拉起全部rank子进程并汇总结果。
++int32_t main(int32_t argc, char** argv)
++{
++    if (argc != 3 && argc != 4) {
++        std::fprintf(stderr, "Usage: %s <tcp://ip:port> <rank_size> [device_list]\n", argv[0]);
++        std::fprintf(stderr, "  device_list: comma-separated NPU ids bound to rank 0..rank_size-1, e.g. 0,2,4,6; "
++                             "default: rank i uses device i\n");
++        return FAILURE;
++    }
++    uint32_t rank_num = 0;
++    if (!examples::parse_uint32(argv[2], rank_num, 2) || rank_num > MAX_RANK_NUM) {
++        std::fprintf(stderr, "invalid rank_size: %s, expected an integer in [2, %u]\n", argv[2], MAX_RANK_NUM);
++        return FAILURE;
++    }
++    // 卡号列表可选；缺省时rank i绑定i号卡。
++    std::vector<uint32_t> device_list(rank_num);
++    for (uint32_t rank = 0U; rank < rank_num; ++rank) {
++        device_list[rank] = rank;
++    }
++    if (argc == 4 && !parse_device_list(argv[3], rank_num, device_list)) {
++        return FAILURE;
++    }
++    const std::string endpoint = argv[1];
++    (void)signal(SIGPIPE, SIG_IGN);
++
++    std::vector<examples::args_of<decltype(run_rank)>> per_rank_args;
++    per_rank_args.reserve(rank_num);
++    for (uint32_t rank = 0U; rank < rank_num; ++rank) {
++        per_rank_args.emplace_back(rank, rank_num, device_list[rank], endpoint);
++    }
++
++    examples::process_group group;
++    if (!group.launch(rank_num, run_rank, std::move(per_rank_args))) {
++        return FAILURE;
++    }
++    const bool passed = group.wait_all();
++
++    std::printf("RESULT | Example=asccomm_batch_read | Status=%s\n", passed ? "PASS" : "FAIL");
++    return passed ? SUCCESS : FAILURE;
++}
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_def.h b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_def.h
+new file mode 100644
+index 0000000..5bbf38c
+--- /dev/null
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_def.h
+@@ -0,0 +1,43 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++#ifndef EXAMPLES_ASCCOMM_BATCH_READ_DEF_H
++#define EXAMPLES_ASCCOMM_BATCH_READ_DEF_H
++
++#include <cstdint>
++
++#include "utils/kernel_result.h"
++
++namespace asccomm_batch_read_example {
++
++constexpr uint32_t DEFAULT_RANK_NUM = 2U;
++constexpr uint32_t MAX_RANK_NUM = 16U;
++constexpr uint32_t MAX_CHANNEL_NUM = MAX_RANK_NUM - 1U;
++constexpr uint32_t DATA_SIZE = 256U;
++constexpr uint64_t SEND_OFFSET = 0U;
++constexpr uint64_t RECV_BASE_OFFSET = DATA_SIZE;
++constexpr uint32_t BATCH_BUFFER_SIZE = 2048U;
++constexpr char MEMORY_TAG[] = "asccomm_batch_read";
++constexpr char SHARED_QUEUE_TAG_PREFIX[] = "asccomm_batch_read_queue";
++
++// host下发给kernel的批量读上下文。
++struct batch_context {
++    uint64_t multi_channel;                   // 多通道句柄
++    uint64_t local_buffer;                    // 本端通信buffer地址
++    uint64_t remote_buffers[MAX_CHANNEL_NUM]; // 各逻辑通道的对端buffer地址
++    uint64_t recv_base;                       // 本端接收区分片基址（相对local_buffer的字节偏移）
++    uint32_t channel_num;                     // 逻辑通道数
++    kernel_result result;                     // kernel执行结果
++    int32_t asccomm_result;                   // asccomm接口返回码
++};
++
++} // namespace asccomm_batch_read_example
++
++#endif // EXAMPLES_ASCCOMM_BATCH_READ_DEF_H
+diff --git a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_kernel.cpp b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_kernel.cpp
+new file mode 100644
+index 0000000..171ea04
+--- /dev/null
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_kernel.cpp
+@@ -0,0 +1,82 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++#include "asccomm/asccomm.h"
++#include "kernel_operator.h"
++
++#include "asccomm_batch_read_def.h"
++
++// 设备侧多通道批量读：多通道batch handle绑定一块UB工作区，逐通道get_handle_ref后添加
++// read_nbi，一次batch_commit统一提交、drain等待全部完成。失败经context上报给host判定。
++namespace asccomm_batch_read_example {
++
++class kernel_asccomm_batch_read {
++    using asccomm_type = asc::asccomm<asc::COMM_PROTOCOL_UB_CTP>;
++
++public:
++    // 从context取多通道句柄与本端buffer地址，批量工作区由入口UB数组提供。
++    __aicore__ inline void init(GM_ADDR context, __ubuf__ uint8_t* workspace)
++    {
++        this->context = reinterpret_cast<__gm__ batch_context*>(context);
++        this->local_buffer = reinterpret_cast<GM_ADDR>(this->context->local_buffer);
++        this->batch_buf = workspace;
++    }
++
++    __aicore__ inline void process()
++    {
++        context->result = KERNEL_SUCCESS;
++        context->asccomm_result = asc::HCOMM_SUCCESS;
++        // 批量接口无需asccomm_init：UB工作区由make_batch_handle绑定；
++        // 多通道句柄用于向多个对端批量提交，get_handle_ref切换逻辑通道与远端内存。
++        auto multi_batch_handle = asccomm.make_batch_handle(
++            static_cast<asc::multi_channel_handle>(context->multi_channel), batch_buf, BATCH_BUFFER_SIZE);
++
++        for (uint32_t channel_index = 0U; channel_index < context->channel_num; ++channel_index) {
++            GM_ADDR remote_addr = reinterpret_cast<GM_ADDR>(context->remote_buffers[channel_index]) + SEND_OFFSET;
++            GM_ADDR local_addr = local_buffer + context->recv_base + channel_index * DATA_SIZE;
++            // 多通道共享同一batch handle与工作区，get_handle_ref切换当前逻辑通道与远端内存。
++            auto& peer_batch_handle = asccomm.get_handle_ref(multi_batch_handle, channel_index, remote_addr);
++            context->asccomm_result = asccomm.read_nbi(peer_batch_handle, local_addr, remote_addr, DATA_SIZE);
++            if (context->asccomm_result != asc::HCOMM_SUCCESS) {
++                context->result = KERNEL_READ_FAILED;
++                return;
++            }
++        }
++        // 统一提交当前批次；提交成功后句柄与工作区可复用提交下一批。
++        context->asccomm_result = asccomm.batch_commit(multi_batch_handle);
++        if (context->asccomm_result != asc::HCOMM_SUCCESS) {
++            context->result = KERNEL_COMMIT_FAILED;
++            return;
++        }
++        // 等待该批量句柄提交的全部任务完成。
++        context->asccomm_result = asccomm.drain(multi_batch_handle);
++        if (context->asccomm_result != asc::HCOMM_SUCCESS) {
++            context->result = KERNEL_DRAIN_FAILED;
++        }
++    }
++
++private:
++    __ubuf__ uint8_t* batch_buf{nullptr};
++    asccomm_type asccomm;
++    __gm__ batch_context* context{nullptr};
++    GM_ADDR local_buffer{nullptr};
++};
++
++} // namespace asccomm_batch_read_example
++
++// 批量读kernel入口：多通道批量下发。
++extern "C" __vector__ __global__ __aicore__ void asccomm_batch_read_kernel(GM_ADDR context)
++{
++    // 批量工作区
++    __ubuf__ uint8_t batch_buf[asccomm_batch_read_example::BATCH_BUFFER_SIZE];
++    asccomm_batch_read_example::kernel_asccomm_batch_read op;
++    op.init(context, batch_buf);
++    op.process();
++}
+diff --git a/examples/aicore/asccomm/README.md b/examples/aicore/asccomm/README.md
+index 5d4c188..27ee135 100644
+--- a/examples/aicore/asccomm/README.md
++++ b/examples/aicore/asccomm/README.md
+@@ -21,6 +21,7 @@
+ | [11_asccomm_roce_api_perf](./11_asccomm_roce_api_perf/README.md) | RoCE接口性能测试：通过`--mode batch/normal`分别测量批量接口和普通接口在不同数据量下的时延与吞吐，覆盖下发、提交、完成和整轮设备耗时。 |
+ | [12_asccomm_urma_normal_api_perf](./12_asccomm_urma_normal_api_perf/README.md) | URMA普通接口性能测试：测量`write_nbi`/`read_nbi`/`write_with_notify_nbi`的时延与带宽，支持p2p/ring拓扑与inline/final两种提交方式。 |
+ | [13_asccomm_urma_batch_api_perf](./13_asccomm_urma_batch_api_perf/README.md) | URMA批量接口性能测试：按`(len, batch_cap)`分档测量批量下发、`batch_commit`与`drain`的时延与带宽，支持p2p/ring拓扑与CQE策略调优。 |
++| [14_asccomm_urma_batch_read](./14_asccomm_urma_batch_read/README.md) | 演示多个URMA Channel共享Jetty，rank 0通过`make_batch_handle`、`get_handle_ref`、`batch_commit`和`drain`从其他所有rank批量拉取数据并校验。 |
+ 
+ ## 使用说明
+ 
+diff --git a/examples/aicore/asccomm/README_en.md b/examples/aicore/asccomm/README_en.md
+index 0002a93..a48823d 100644
+--- a/examples/aicore/asccomm/README_en.md
++++ b/examples/aicore/asccomm/README_en.md
+@@ -21,6 +21,7 @@ This directory provides CommRW point-to-point communication samples, covering or
+ | [11_asccomm_roce_api_perf](./11_asccomm_roce_api_perf/README_en.md) | RoCE interface performance test: measures latency and throughput of batch and normal APIs at different payload sizes through `--mode batch/normal`, covering issue, commit, completion, and whole-round device time. |
+ | [12_asccomm_urma_normal_api_perf](./12_asccomm_urma_normal_api_perf/README_en.md) | URMA normal interface performance test: measures latency and bandwidth of `write_nbi`/`read_nbi`/`write_with_notify_nbi`, supporting p2p/ring topologies and inline/final commit modes. |
+ | [13_asccomm_urma_batch_api_perf](./13_asccomm_urma_batch_api_perf/README_en.md) | URMA batch interface performance test: measures batch posting, `batch_commit`, and `drain` latency and bandwidth across `(len, batch_cap)` tiers, supporting p2p/ring topologies and CQE policy tuning. |
++| [14_asccomm_urma_batch_read](./14_asccomm_urma_batch_read/README_en.md) | Demonstrates multiple URMA channels sharing a Jetty, with rank 0 pulling data in batches from all other ranks through `make_batch_handle`, `get_handle_ref`, `batch_commit`, and `drain`, and verifying the received data. |
+ 
+ ## Usage Notes
+ 

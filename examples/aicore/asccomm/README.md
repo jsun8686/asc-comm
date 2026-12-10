@@ -21,6 +21,8 @@
 | [11_asccomm_roce_api_perf](./11_asccomm_roce_api_perf/README.md) | RoCE接口性能测试：通过`--mode batch/normal`分别测量批量接口和普通接口在不同数据量下的时延与吞吐，覆盖下发、提交、完成和整轮设备耗时。 |
 | [12_asccomm_urma_normal_api_perf](./12_asccomm_urma_normal_api_perf/README.md) | URMA普通接口性能测试：测量`write_nbi`/`read_nbi`/`write_with_notify_nbi`的时延与带宽，支持p2p/ring拓扑与inline/final两种提交方式。 |
 | [13_asccomm_urma_batch_api_perf](./13_asccomm_urma_batch_api_perf/README.md) | URMA批量接口性能测试：按`(len, batch_cap)`分档测量批量下发、`batch_commit`与`drain`的时延与带宽，支持p2p/ring拓扑与CQE策略调优。 |
+| [14_asccomm_urma_batch_read](./14_asccomm_urma_batch_read/README.md) | 演示多个URMA Channel共享Jetty，rank 0通过`make_batch_handle`、`get_handle_ref`、`batch_commit`和`drain`从其他所有rank批量拉取数据并校验。 |
+| [15_asccomm_urma_batch_read_hcomm_endpoint](./15_asccomm_urma_batch_read_hcomm_endpoint/README.md) | 在14号样例基础上改用hcomm裸接口建链（`HcommEndpointCreate`+`HcommMemReg/Export/Import`+`HcommChannelDesc`），不经HCCL通信域创建共享Jetty多通道句柄，rank 0批量拉取其他所有rank数据并校验。 |
 
 ## 使用说明
 

@@ -21,6 +21,8 @@ This directory provides CommRW point-to-point communication samples, covering or
 | [11_asccomm_roce_api_perf](./11_asccomm_roce_api_perf/README_en.md) | RoCE interface performance test: measures latency and throughput of batch and normal APIs at different payload sizes through `--mode batch/normal`, covering issue, commit, completion, and whole-round device time. |
 | [12_asccomm_urma_normal_api_perf](./12_asccomm_urma_normal_api_perf/README_en.md) | URMA normal interface performance test: measures latency and bandwidth of `write_nbi`/`read_nbi`/`write_with_notify_nbi`, supporting p2p/ring topologies and inline/final commit modes. |
 | [13_asccomm_urma_batch_api_perf](./13_asccomm_urma_batch_api_perf/README_en.md) | URMA batch interface performance test: measures batch posting, `batch_commit`, and `drain` latency and bandwidth across `(len, batch_cap)` tiers, supporting p2p/ring topologies and CQE policy tuning. |
+| [14_asccomm_urma_batch_read](./14_asccomm_urma_batch_read/README_en.md) | Demonstrates multiple URMA channels sharing a Jetty, with rank 0 pulling data in batches from all other ranks through `make_batch_handle`, `get_handle_ref`, `batch_commit`, and `drain`, and verifying the received data. |
+| [15_asccomm_urma_batch_read_hcomm_endpoint](./15_asccomm_urma_batch_read_hcomm_endpoint/README_en.md) | Based on sample 14, links with raw hcomm APIs (`HcommEndpointCreate` + `HcommMemReg/Export/Import` + `HcommChannelDesc`) without an HCCL communicator to create the shared-Jetty multi-channel handle; rank 0 pulls data from all other ranks in batches and verifies it. |
 
 ## Usage Notes
 

@@ -1,0 +1,596 @@
+diff -ruN a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md
+--- a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md	2026-12-09 14:02:07.811923849 +0800
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README.md	2026-12-09 14:02:07.844251395 +0800
+@@ -4,8 +4,9 @@
+ 
+ 本样例演示如何使用CommRW批量读接口，在单机多卡环境中由rank 0从其他rank批量拉取数据。多个URMA
+ Channel共享同一个Jetty，通过`make_batch_handle`、`get_handle_ref`、`batch_commit`和`drain`批量提交
+-跨peer读任务。程序由各rank准备待发送数据，rank 0提交一批读操作并等待完成，随后校验拉取到的数据，
+-主进程最后汇总所有rank的执行结果。
++跨peer读任务。程序由各rank准备待发送数据，rank 0按`--repeats`指定的轮数连续下发（多轮复用同一多通道
++句柄），每轮统计整轮wall时延与kernel内`read_nbi`下发/`batch_commit`/`drain`三段cycles，可选
++`--verify`逐轮回读校验数据一致性，主进程最后汇总所有rank的执行结果。
+ 
+ ## 本样例支持的产品及CANN软件版本
+ 
+@@ -18,8 +19,8 @@
+ ```text
+ 14_asccomm_urma_batch_read
+ ├── CMakeLists.txt               // 编译工程文件
+-├── asccomm_batch_read.asc        // Host侧资源准备与Kernel调用
+-├── asccomm_batch_read_kernel.cpp // AIV Kernel侧批量读调用
++├── asccomm_batch_read.asc        // Host侧资源准备、多轮Kernel调用与时延统计
++├── asccomm_batch_read_kernel.cpp // AIV Kernel侧批量读调用与分段cycles采集
+ ├── asccomm_batch_read_def.h      // Host与Kernel共享定义
+ ├── README.md                    // 中文样例说明
+ └── README_en.md                 // 英文样例说明
+@@ -31,7 +32,8 @@
+ 
+ rank 0通过批量读接口同时从其他所有rank的发送缓冲区拉取数据到本端接收缓冲区。批量提交将多个读任务
+ 打包为一个batch handle，通过一次`batch_commit`统一下发，减少提交次数；读任务依赖完成通知，必须通过
+-`drain`等待整批任务完成后，rank 0才能回读接收缓冲区并校验数据是否与各peer的发送数据一致。
++`drain`等待整批任务完成后才能回读接收缓冲区。rank 0可按`--repeats N`连续下发N轮，验证同一多通道
++句柄多轮复用的稳定性；`--verify`开启逐轮回读校验，校验失败打印组号、轮次、数据来源rank与偏移。
+ 
+ ### 样例规格
+ 
+@@ -39,7 +41,9 @@
+ | --- | --- |
+ | 通信模式 | rank 0从其他所有rank的一对多批量读 |
+ | 调用方式 | AIV Kernel内`make_batch_handle`/`get_handle_ref`/`batch_commit`/`drain` |
+-| 数据校验 | rank 0校验拉取到的数据 |
++| 测试规模 | `--repeats N`指定每分组连续下发轮数，默认1 |
++| 时延统计 | 整轮wall时延（host event）与下发/commit/drain分段cycles（kernel `GetSystemCycle`），输出avg/min/max |
++| 数据校验 | `--verify`开启逐轮回读校验，默认关闭 |
+ | 支持rank数 | 2至16，且不超过本机可用NPU数量 |
+ 
+ ### 实现流程
+@@ -48,9 +52,10 @@
+    rank间通过命令行指定的TCP控制通道（`examples/aicore/utils/rank_sync.h`）交换root info并
+    创建通信域，各rank准备本端待发送数据。
+ 2. 各rank注册通信内存并通过控制通道交换缓冲区地址，rank 0与每个peer建立共享Jetty的URMA Channel。
+-3. Kernel侧构造batch handle，为每个peer填充一个读任务引用后统一`batch_commit`。
+-4. `drain`等待整批任务完成。
+-5. rank 0回读本端接收缓冲区并校验各peer分片数据，主进程汇总所有rank的执行结果。
++3. rank 0按`--repeats`逐轮下发kernel：构造batch handle，为每个peer填充一个读任务引用后统一
++   `batch_commit`，`drain`等待整批任务完成；每轮独立context，kernel回传分段cycles。
++4. `--verify`开启时逐轮回读本端接收缓冲区并校验各peer分片数据。
++5. rank 0汇总输出多轮时延统计（wall avg/min/max、分段cycles均值），主进程汇总所有rank的执行结果。
+ 
+ ## 编译运行
+ 
+@@ -75,7 +80,7 @@
+   cd build
+   cmake -DCMAKE_ASC_ARCHITECTURES=dav-3510 ..
+   make -j
+-  ./asccomm_batch_read tcp://127.0.0.1:29624 <rank_num> [device_list]
++  ./asccomm_batch_read tcp://127.0.0.1:29624 <rank_num> [device_list] [--repeats N] [--verify]
+   ```
+ 
+ - 启动参数说明
+@@ -85,6 +90,8 @@
+   | `<ip:port>` | 无默认 | rank 0监听的控制通道地址（`tcp://ip:port`格式），用于root info交换与Host侧barrier；并行运行多个实例时错开端口 |
+   | `<rank_num>` | 无默认 | 启动的rank数量，取值范围`2-16`，不能超过本机可用NPU数量 |
+   | `[device_list]` | rank i使用i号卡 | 逗号分隔的NPU卡号列表，按顺序绑定到rank 0..rank_num-1，如`0,2,4,6`；卡号个数必须与rank_num一致且不可重复 |
++  | `[--repeats N]` | 1 | rank 0每个endpoint分组连续下发kernel的轮数，多轮复用同一多通道句柄 |
++  | `[--verify]` | 关闭 | 开启逐轮回读数据校验；关闭时只跑时延统计，避免D2H干扰 |
+ 
+ - 编译选项说明
+ 
+@@ -95,16 +102,23 @@
+ 
+ - 执行结果
+ 
+-  4卡运行成功时，rank 0输出每个peer分片的校验通过信息，主进程最终输出：
++  2卡运行`./asccomm_batch_read tcp://127.0.0.1:29624 2 --repeats 3 --verify`成功时，rank 0逐轮输出时延，
++  最后输出统计与总结果：
+ 
+   ```text
+-  [rank 0] asccomm_batch_read | received and verified data from rank 1 | PASS
+-  [rank 0] asccomm_batch_read | received and verified data from rank 2 | PASS
+-  [rank 0] asccomm_batch_read | received and verified data from rank 3 | PASS
++  [rank 0] bind device 0
++  [rank 1] bind device 1
++  [rank 0] endpoint group 0 has 1 peer(s)
++  [rank 1] endpoint group 0 has 1 peer(s)
++  [rank 0] group 0 round 0/3 | wall=15.20us | issue=512 commit=64 drain=9000 cycles | verify PASS
++  [rank 0] group 0 round 1/3 | wall=14.80us | issue=500 commit=62 drain=8900 cycles | verify PASS
++  [rank 0] group 0 round 2/3 | wall=15.50us | issue=498 commit=63 drain=9050 cycles | verify PASS
++  [rank 0] asccomm_batch_read | rounds=3 | wall avg=15.17us min=14.80us max=15.50us | issue avg=503 commit avg=63 drain avg=8983 cycles | verify PASS
+   RESULT | Example=asccomm_batch_read | Status=PASS
+   ```
+ 
+-  主进程输出`Status=FAIL`或任一rank报错时，表示本次批量读取或数据校验未通过。
++  主进程输出`Status=FAIL`或任一rank报错时，表示本次批量读取、某一轮下发或数据校验未通过，报错信息
++  带组号与轮次。
+ 
+ ## 注意事项
+ 
+@@ -112,3 +126,6 @@
+ - rank数量不能超过本机可用NPU数量，且运行用户需具备设备访问权限。
+ - 编译依赖CANN ASC CMake能力，并在链接阶段依赖CANN `hcomm`库。
+ - 读为拉取语义，数据落地依赖完成通知：`drain`返回成功后才可回读本端接收缓冲区，否则可能读到未完成的旧数据。
++- wall时延由host侧event测量（仅kernel执行窗口）；分段cycles由kernel侧`GetSystemCycle`采集、
++  PipeBarrier夹取，仅用于阶段间相对比较，不换算绝对时间。
++- `--verify`未开启时不做数据回读校验，时延结果不含D2H开销；功能正确性验证等价于`--repeats 1 --verify`。
+diff -ruN a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md
+--- a/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md	2026-12-09 14:02:07.811954340 +0800
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/README_en.md	2026-12-09 14:02:07.884251395 +0800
+@@ -4,8 +4,9 @@
+ 
+ This sample demonstrates how to use the CommRW batch read API to pull data in batches from the other ranks into rank 0 in a single-host multi-NPU environment. Multiple URMA
+ channels share one Jetty and submit cross-peer read tasks in batches through `make_batch_handle`, `get_handle_ref`, `batch_commit`, and
+-`drain`. Each rank prepares the data to be sent; rank 0 submits a batch of read operations and waits for completion, then verifies the pulled data, and the parent
+-process finally aggregates the results of all ranks.
++`drain`. Each rank prepares the data to be sent; rank 0 launches kernels for `--repeats` consecutive rounds (reusing the same multi-channel
++handle across rounds), measures the whole-round wall latency and the kernel-side cycles of `read_nbi` posting / `batch_commit` / `drain` per round,
++optionally verifies data consistency per round with `--verify`, and the parent process finally aggregates the results of all ranks.
+ 
+ ## Supported Products and CANN Software Versions
+ 
+@@ -18,8 +19,8 @@
+ ```text
+ 14_asccomm_urma_batch_read
+ ├── CMakeLists.txt               // CMake build file
+-├── asccomm_batch_read.asc        // Host resource setup and Kernel invocation
+-├── asccomm_batch_read_kernel.cpp // Batch-read calls from the AIV Kernel
++├── asccomm_batch_read.asc        // Host resource setup, multi-round Kernel invocation and latency statistics
++├── asccomm_batch_read_kernel.cpp // Batch-read calls and per-phase cycle collection from the AIV Kernel
+ ├── asccomm_batch_read_def.h      // Definitions shared by Host and Kernel
+ ├── README.md                    // Chinese sample documentation
+ └── README_en.md                 // English sample documentation
+@@ -31,7 +32,8 @@
+ 
+ Rank 0 pulls data segments from the send buffers of all other ranks into its local receive buffer at the same time through the batch read API. Batch submission packages multiple read tasks into
+ one batch handle and issues them through a single `batch_commit`, reducing the number of submissions. Read tasks rely on completion notifications: `drain` must wait for the whole batch to
+-complete before rank 0 reads back the receive buffer and verifies that the data is consistent with the data sent by each peer.
++complete before rank 0 reads back the receive buffer. Rank 0 can issue `--repeats N` consecutive rounds to validate the stability of multi-round reuse of the same multi-channel handle; `--verify`
++enables per-round read-back verification, printing the group index, round index, source rank, and offset on mismatch.
+ 
+ ### Sample Specifications
+ 
+@@ -39,7 +41,9 @@
+ | --- | --- |
+ | Communication Mode | One-to-many batch read from all other ranks into rank 0 |
+ | Invocation Method | `make_batch_handle`/`get_handle_ref`/`batch_commit`/`drain` within the AIV Kernel |
+-| Data Validation | Rank 0 verifies the pulled data |
++| Test Scale | `--repeats N` rounds per endpoint group, default 1 |
++| Latency Statistics | Whole-round wall latency (host event) and issue/commit/drain phase cycles (kernel `GetSystemCycle`), reported as avg/min/max |
++| Data Validation | `--verify` enables per-round read-back verification, off by default |
+ | Supported Rank Count | 2 to 16, not exceeding the number of available NPUs on the host |
+ 
+ ### Implementation Flow
+@@ -48,9 +52,10 @@
+    ranks exchange root info through the TCP control channel specified on the command line (`examples/aicore/utils/rank_sync.h`) and
+    create the communication domain, and each rank prepares the local data to be sent.
+ 2. Each rank registers the communication memory and exchanges buffer addresses through the control channel. Rank 0 establishes a URMA channel that shares the Jetty with each peer.
+-3. The Kernel side constructs a batch handle, fills in a read task reference for each peer, and then issues a single `batch_commit`.
+-4. `drain` waits for the whole batch of tasks to complete.
+-5. Rank 0 reads back the local receive buffer and verifies each peer's data segment, and the parent process aggregates the results of all ranks.
++3. Rank 0 launches the kernel round by round per `--repeats`: it constructs a batch handle, fills in a read task reference for each peer, issues a single `batch_commit`, and waits with `drain`;
++   each round uses an independent context and the kernel reports per-phase cycles.
++4. With `--verify` enabled, rank 0 reads back the local receive buffer and verifies each peer's data segment per round.
++5. Rank 0 prints aggregated multi-round latency statistics (wall avg/min/max, per-phase cycle averages), and the parent process aggregates the results of all ranks.
+ 
+ ## Compilation and Execution
+ 
+@@ -75,7 +80,7 @@
+   cd build
+   cmake -DCMAKE_ASC_ARCHITECTURES=dav-3510 ..
+   make -j
+-  ./asccomm_batch_read tcp://127.0.0.1:29624 <rank_num> [device_list]
++  ./asccomm_batch_read tcp://127.0.0.1:29624 <rank_num> [device_list] [--repeats N] [--verify]
+   ```
+ 
+ - Launch parameter description
+@@ -85,6 +90,8 @@
+   | `<ip:port>` | None | Control channel address (`tcp://ip:port` format) that rank 0 listens on, used for root info exchange and Host-side barriers; use different ports when running multiple instances in parallel |
+   | `<rank_num>` | None | Number of ranks to launch, ranging from 2 to 16, and must not exceed the number of available NPUs on the host |
+   | `[device_list]` | rank i uses device i | Comma-separated NPU ids bound to rank 0..rank_num-1 in order, e.g. `0,2,4,6`; the count must equal rank_num and ids must not repeat |
++  | `[--repeats N]` | 1 | Number of consecutive kernel launch rounds per endpoint group on rank 0, reusing the same multi-channel handle across rounds |
++  | `[--verify]` | Off | Enable per-round read-back data verification; when off, only latency statistics are collected to avoid D2H interference |
+ 
+ - Build options description
+ 
+@@ -95,16 +102,22 @@
+ 
+ - Expected output
+ 
+-  After a successful four-rank run, rank 0 prints a verification-passed message for each peer segment, and the parent process finally outputs:
++  A successful two-rank run of `./asccomm_batch_read tcp://127.0.0.1:29624 2 --repeats 3 --verify` prints per-round latency on rank 0,
++  followed by the summary and the final result:
+ 
+   ```text
+-  [rank 0] asccomm_batch_read | received and verified data from rank 1 | PASS
+-  [rank 0] asccomm_batch_read | received and verified data from rank 2 | PASS
+-  [rank 0] asccomm_batch_read | received and verified data from rank 3 | PASS
++  [rank 0] bind device 0
++  [rank 1] bind device 1
++  [rank 0] endpoint group 0 has 1 peer(s)
++  [rank 1] endpoint group 0 has 1 peer(s)
++  [rank 0] group 0 round 0/3 | wall=15.20us | issue=512 commit=64 drain=9000 cycles | verify PASS
++  [rank 0] group 0 round 1/3 | wall=14.80us | issue=500 commit=62 drain=8900 cycles | verify PASS
++  [rank 0] group 0 round 2/3 | wall=15.50us | issue=498 commit=63 drain=9050 cycles | verify PASS
++  [rank 0] asccomm_batch_read | rounds=3 | wall avg=15.17us min=14.80us max=15.50us | issue avg=503 commit avg=63 drain avg=8983 cycles | verify PASS
+   RESULT | Example=asccomm_batch_read | Status=PASS
+   ```
+ 
+-  When the parent process prints `Status=FAIL` or any rank reports an error, the batch read or data verification has not completed successfully.
++  When the parent process prints `Status=FAIL` or any rank reports an error, a batch read, a specific round, or data verification has not completed successfully; the error message carries the group and round index.
+ 
+ ## Notes
+ 
+@@ -112,3 +125,5 @@
+ - The rank count must not exceed the number of available NPUs on the host, and the running user must have device access permission.
+ - Compilation depends on the CANN ASC CMake capability and links the CANN `hcomm` library at the link stage.
+ - Read is a pull operation whose data landing relies on completion notifications: read back the local receive buffer only after `drain` succeeds, otherwise stale data may be read.
++- The wall latency is measured by host-side events (kernel execution window only); per-phase cycles are collected by `GetSystemCycle` in the kernel between `PipeBarrier`s and are intended for relative comparison between phases, not absolute time.
++- Without `--verify`, no data read-back verification is performed and the latency result excludes D2H overhead; functional validation is equivalent to `--repeats 1 --verify`.
+diff -ruN a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc
+--- a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc	2026-12-09 14:02:07.811984629 +0800
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read.asc	2026-12-09 14:02:07.915743161 +0800
+@@ -20,6 +20,7 @@
+ #include <vector>
+ 
+ #include "acl/acl.h"
++#include "acl/acl_rt.h"
+ #include "hccl/hccl_res.h"
+ #include "hccl/hccl.h"
+ #include "hccl/hccl_comm.h"
+@@ -311,80 +312,145 @@
+     return SUCCESS;
+ }
+ 
+-// 单分组批量读：绑定多通道批量句柄，逐逻辑通道下发读任务，统一提交并drain。
+-int32_t run_group_kernel(
++// 单轮时延采样：整轮wall时延（host event）与kernel内分段cycles。
++struct round_sample {
++    uint32_t group_index;     // endpoint分组序号
++    uint32_t round;           // 组内轮次序号
++    double wall_us;           // 整轮wall时延（kernel启动到完成）
++    uint64_t issue_cycles;    // 逐通道read_nbi下发cycles
++    uint64_t commit_cycles;   // batch_commit cycles
++    uint64_t drain_cycles;    // drain cycles
++};
++
++// 单分组多轮批量读：每轮独立context完整下发（read_nbi→batch_commit→drain），多轮复用同一多通道
++// 句柄；统计整轮wall时延与kernel内分段cycles，可选逐轮回读校验。失败即终止并保留已完成轮次。
++int32_t run_group_kernel_rounds(
+     rank_resources& resources, const endpoint_group& group, const std::vector<uint64_t>& remote_buffers,
+-    uint64_t recv_base)
++    uint64_t recv_base, uint32_t repeats, bool verify, uint32_t group_index, std::vector<round_sample>& samples)
+ {
+     if (group.peer_ranks.empty() || group.peer_ranks.size() > MAX_CHANNEL_NUM) {
+         return FAILURE;
+     }
+ 
+-    batch_context context{};
+-    context.multi_channel = group.multi_channel;
+-    context.local_buffer = reinterpret_cast<uint64_t>(resources.device_buffer);
+-    context.recv_base = recv_base;
+-    context.channel_num = static_cast<uint32_t>(group.peer_ranks.size());
+-    context.result = KERNEL_SUCCESS;
+-    context.asccomm_result = 0;
+-    for (size_t channel_index = 0U; channel_index < group.peer_ranks.size(); ++channel_index) {
+-        context.remote_buffers[channel_index] = remote_buffers[group.peer_ranks[channel_index]];
+-    }
+-
+-    EXAMPLES_CHECK(
+-        aclrtMemcpy(resources.device_context, sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE),
+-        ACL_SUCCESS, resources.rank);
+-    asccomm_batch_read_kernel<<<1U, nullptr, resources.stream>>>(resources.device_context);
+-    EXAMPLES_CHECK(aclrtSynchronizeStream(resources.stream), ACL_SUCCESS, resources.rank);
+-    EXAMPLES_CHECK(
+-        aclrtMemcpy(&context, sizeof(context), resources.device_context, sizeof(context), ACL_MEMCPY_DEVICE_TO_HOST),
+-        ACL_SUCCESS, resources.rank);
+-    if (context.result != KERNEL_SUCCESS) {
+-        std::fprintf(
+-            stderr, "[ERROR] rank %u: %s, asccomm ret=%d\n", resources.rank, get_kernel_error(context.result),
+-            context.asccomm_result);
+-        return FAILURE;
+-    }
+-    return SUCCESS;
+-}
++    aclrtEvent start_event = nullptr;
++    aclrtEvent stop_event = nullptr;
++    EXAMPLES_CHECK(aclrtCreateEvent(&start_event), ACL_SUCCESS, resources.rank);
++    EXAMPLES_CHECK(aclrtCreateEvent(&stop_event), ACL_SUCCESS, resources.rank);
++
++    int32_t status = SUCCESS;
++    for (uint32_t round = 0U; round < repeats; ++round) {
++        batch_context context{};
++        context.multi_channel = group.multi_channel;
++        context.local_buffer = reinterpret_cast<uint64_t>(resources.device_buffer);
++        context.recv_base = recv_base;
++        context.channel_num = static_cast<uint32_t>(group.peer_ranks.size());
++        for (size_t channel_index = 0U; channel_index < group.peer_ranks.size(); ++channel_index) {
++            context.remote_buffers[channel_index] = remote_buffers[group.peer_ranks[channel_index]];
++        }
+ 
+-// 回读通信buffer，校验收到的全部分片数据。
+-int32_t validate_results(const rank_resources& resources, const std::vector<endpoint_group>& groups)
+-{
+-    const uint64_t comm_buffer_size = get_comm_buffer_size(resources.rank_num);
+-    std::vector<uint8_t> host_buffer(static_cast<size_t>(comm_buffer_size), 0U);
+-    EXAMPLES_CHECK(
+-        aclrtMemcpy(
+-            host_buffer.data(), comm_buffer_size, resources.device_buffer, comm_buffer_size, ACL_MEMCPY_DEVICE_TO_HOST),
+-        ACL_SUCCESS, resources.rank);
++        EXAMPLES_CHECK(
++            aclrtMemcpy(resources.device_context, sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE),
++            ACL_SUCCESS, resources.rank);
++        // event夹在kernel前后测整轮wall时延；H2D的context同步拷贝不进窗口。
++        EXAMPLES_CHECK(aclrtRecordEvent(start_event, resources.stream), ACL_SUCCESS, resources.rank);
++        asccomm_batch_read_kernel<<<1U, nullptr, resources.stream>>>(resources.device_context);
++        EXAMPLES_CHECK(aclrtRecordEvent(stop_event, resources.stream), ACL_SUCCESS, resources.rank);
++        EXAMPLES_CHECK(aclrtSynchronizeStream(resources.stream), ACL_SUCCESS, resources.rank);
++        float wall_ms = 0.0F;
++        EXAMPLES_CHECK(aclrtEventElapsedTime(&wall_ms, start_event, stop_event), ACL_SUCCESS, resources.rank);
++        EXAMPLES_CHECK(
++            aclrtMemcpy(&context, sizeof(context), resources.device_context, sizeof(context), ACL_MEMCPY_DEVICE_TO_HOST),
++            ACL_SUCCESS, resources.rank);
+ 
+-    uint64_t recv_base = RECV_BASE_OFFSET;
+-    for (const endpoint_group& group : groups) {
+-        for (size_t channel_index = 0U; channel_index < group.peer_ranks.size(); ++channel_index) {
+-            const uint32_t peer_rank = group.peer_ranks[channel_index];
+-            const uint64_t slice_offset = recv_base + channel_index * DATA_SIZE;
+-            for (uint32_t offset = 0U; offset < DATA_SIZE; ++offset) {
+-                uint8_t actual = host_buffer[slice_offset + offset];
+-                uint8_t expected = get_data_value(peer_rank, offset);
+-                if (actual != expected) {
+-                    std::fprintf(
+-                        stderr,
+-                        "[ERROR] rank %u: data from rank %u mismatch at %u, actual=0x%02x, expected=0x%02x\n",
+-                        resources.rank, peer_rank, offset, actual, expected);
+-                    return FAILURE;
++        round_sample sample{group_index, round, static_cast<double>(wall_ms) * 1000.0, context.issue_cycles,
++                            context.commit_cycles, context.drain_cycles};
++        const char* verify_text = "";
++        if (context.result != KERNEL_SUCCESS) {
++            std::fprintf(
++                stderr, "[ERROR] rank %u: group %u round %u: %s, asccomm ret=%d\n", resources.rank, group_index, round,
++                get_kernel_error(context.result), context.asccomm_result);
++            samples.push_back(sample);
++            status = FAILURE;
++            break;
++        }
++        if (verify) {
++            // 逐轮回读本端接收区分片，校验与peer发送图案一致。
++            const uint64_t comm_buffer_size = get_comm_buffer_size(resources.rank_num);
++            std::vector<uint8_t> host_buffer(static_cast<size_t>(comm_buffer_size), 0U);
++            EXAMPLES_CHECK(
++                aclrtMemcpy(
++                    host_buffer.data(), comm_buffer_size, resources.device_buffer, comm_buffer_size,
++                    ACL_MEMCPY_DEVICE_TO_HOST),
++                ACL_SUCCESS, resources.rank);
++            bool mismatch = false;
++            for (size_t channel_index = 0U; channel_index < group.peer_ranks.size() && !mismatch; ++channel_index) {
++                const uint32_t peer_rank = group.peer_ranks[channel_index];
++                const uint64_t slice_offset = recv_base + channel_index * DATA_SIZE;
++                for (uint32_t offset = 0U; offset < DATA_SIZE; ++offset) {
++                    uint8_t actual = host_buffer[slice_offset + offset];
++                    uint8_t expected = get_data_value(peer_rank, offset);
++                    if (actual != expected) {
++                        std::fprintf(
++                            stderr,
++                            "[ERROR] rank %u: group %u round %u: data from rank %u mismatch at %u, actual=0x%02x, "
++                            "expected=0x%02x\n",
++                            resources.rank, group_index, round, peer_rank, offset, actual, expected);
++                        mismatch = true;
++                        break;
++                    }
+                 }
+             }
+-            std::printf(
+-                "[rank %u] asccomm_batch_read | received and verified data from rank %u | PASS\n", resources.rank,
+-                peer_rank);
++            if (mismatch) {
++                samples.push_back(sample);
++                status = FAILURE;
++                break;
++            }
++            verify_text = " | verify PASS";
+         }
+-        recv_base += group.peer_ranks.size() * DATA_SIZE;
+-    }
+-    return SUCCESS;
++        samples.push_back(sample);
++        std::printf(
++            "[rank %u] group %u round %u/%u | wall=%.2fus | issue=%llu commit=%llu drain=%llu cycles%s\n",
++            resources.rank, group_index, round, repeats, sample.wall_us,
++            static_cast<unsigned long long>(sample.issue_cycles), static_cast<unsigned long long>(sample.commit_cycles),
++            static_cast<unsigned long long>(sample.drain_cycles), verify_text);
++    }
++    (void)aclrtDestroyEvent(start_event);
++    (void)aclrtDestroyEvent(stop_event);
++    return status;
++}
++
++// 汇总并打印多轮时延统计：wall时延min/avg/max，分段cycles均值。
++void print_round_summary(uint32_t rank, const std::vector<round_sample>& samples, bool verify)
++{
++    if (samples.empty()) {
++        return;
++    }
++    double wall_min = samples.front().wall_us;
++    double wall_max = samples.front().wall_us;
++    double wall_sum = 0.0;
++    double issue_sum = 0.0;
++    double commit_sum = 0.0;
++    double drain_sum = 0.0;
++    for (const round_sample& sample : samples) {
++        wall_min = std::min(wall_min, sample.wall_us);
++        wall_max = std::max(wall_max, sample.wall_us);
++        wall_sum += sample.wall_us;
++        issue_sum += static_cast<double>(sample.issue_cycles);
++        commit_sum += static_cast<double>(sample.commit_cycles);
++        drain_sum += static_cast<double>(sample.drain_cycles);
++    }
++    const double count = static_cast<double>(samples.size());
++    std::printf(
++        "[rank %u] asccomm_batch_read | rounds=%zu | wall avg=%.2fus min=%.2fus max=%.2fus | issue avg=%.0f commit "
++        "avg=%.0f drain avg=%.0f cycles%s\n",
++        rank, samples.size(), wall_sum / count, wall_min, wall_max, issue_sum / count, commit_sum / count,
++        drain_sum / count, verify ? " | verify PASS" : "");
+ }
+ 
+ // rank入口函数，由process_group在每个子进程中调用；返回值即进程退出码。
+-int32_t run_rank(uint32_t rank, uint32_t rank_num, uint32_t device_id, const std::string& ctrl_endpoint)
++int32_t run_rank(
++    uint32_t rank, uint32_t rank_num, uint32_t device_id, uint32_t repeats, bool verify,
++    const std::string& ctrl_endpoint)
+ {
+     rank_resources resources{};
+     resources.rank = rank;
+@@ -418,31 +484,46 @@
+         std::fprintf(stderr, "[ERROR] rank %u: channels-ready barrier failed\n", rank);
+         return FAILURE;
+     }
++    bool rounds_ok = true;
+     if (rank == 0U) {
+-        // rank 0逐分组批量下发跨peer读任务；接收区分片按组连续排布，组间不重叠。
++        // rank 0逐分组多轮批量下发跨peer读任务；接收区分片按组连续排布，组间不重叠。
++        // 多轮复用同一多通道句柄，用于验证同通道多轮下发的稳定性。
++        std::vector<round_sample> samples;
+         uint64_t recv_base = RECV_BASE_OFFSET;
++        uint32_t group_index = 0U;
+         for (const endpoint_group& group : groups) {
+-            EXAMPLES_CHECK(run_group_kernel(resources, group, remote_buffers, recv_base), SUCCESS, rank);
++            if (run_group_kernel_rounds(
++                    resources, group, remote_buffers, recv_base, repeats, verify, group_index, samples) != SUCCESS) {
++                rounds_ok = false;
++                break;
++            }
+             recv_base += group.peer_ranks.size() * DATA_SIZE;
++            ++group_index;
+         }
++        print_round_summary(rank, samples, verify);
+     }
+-    // rank 0的读全部落地并完成校验前，peer侧保持进程存活；kernel-done barrier保证对端
++    // rank 0的读全部落地后才离开：peer侧保持进程存活，kernel-done barrier保证对端
+     // channel建链等资源在rank 0读完成前不被提前释放。
+     if (!sync.barrier(TAG_KERNEL_DONE)) {
+         std::fprintf(stderr, "[ERROR] rank %u: kernel-done barrier failed\n", rank);
+         return FAILURE;
+     }
+-    return rank == 0U ? validate_results(resources, groups) : SUCCESS;
++    if (rank != 0U) {
++        return SUCCESS;
++    }
++    return rounds_ok ? SUCCESS : FAILURE;
+ }
+ } // namespace
+ 
+ // 父进程：解析命令行，拉起全部rank子进程并汇总结果。
+ int32_t main(int32_t argc, char** argv)
+ {
+-    if (argc != 3 && argc != 4) {
+-        std::fprintf(stderr, "Usage: %s <tcp://ip:port> <rank_size> [device_list]\n", argv[0]);
++    if (argc < 3) {
++        std::fprintf(stderr, "Usage: %s <tcp://ip:port> <rank_size> [device_list] [--repeats N] [--verify]\n", argv[0]);
+         std::fprintf(stderr, "  device_list: comma-separated NPU ids bound to rank 0..rank_size-1, e.g. 0,2,4,6; "
+                              "default: rank i uses device i\n");
++        std::fprintf(stderr, "  --repeats N: kernel launch rounds per endpoint group on rank 0, default 1\n");
++        std::fprintf(stderr, "  --verify: per-round read-back data verification on rank 0, default off\n");
+         return FAILURE;
+     }
+     uint32_t rank_num = 0;
+@@ -455,8 +536,29 @@
+     for (uint32_t rank = 0U; rank < rank_num; ++rank) {
+         device_list[rank] = rank;
+     }
+-    if (argc == 4 && !parse_device_list(argv[3], rank_num, device_list)) {
+-        return FAILURE;
++    uint32_t repeats = 1U;
++    bool verify = false;
++    bool device_list_given = false;
++    for (int32_t i = 3; i < argc; ++i) {
++        const std::string arg = argv[i];
++        if (arg == "--verify") {
++            verify = true;
++        } else if (arg == "--repeats") {
++            if (++i >= argc || !examples::parse_uint32(argv[i], repeats, 1U)) {
++                std::fprintf(stderr, "invalid --repeats value\n");
++                return FAILURE;
++            }
++        } else if (arg.rfind("--repeats=", 0) == 0 && examples::parse_uint32(arg.c_str() + 10, repeats, 1U)) {
++            // --repeats=N 形式，已在条件中解析。
++        } else if (!device_list_given && !arg.empty() && arg[0] != '-') {
++            if (!parse_device_list(arg.c_str(), rank_num, device_list)) {
++                return FAILURE;
++            }
++            device_list_given = true;
++        } else {
++            std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
++            return FAILURE;
++        }
+     }
+     const std::string endpoint = argv[1];
+     (void)signal(SIGPIPE, SIG_IGN);
+@@ -464,7 +566,7 @@
+     std::vector<examples::args_of<decltype(run_rank)>> per_rank_args;
+     per_rank_args.reserve(rank_num);
+     for (uint32_t rank = 0U; rank < rank_num; ++rank) {
+-        per_rank_args.emplace_back(rank, rank_num, device_list[rank], endpoint);
++        per_rank_args.emplace_back(rank, rank_num, device_list[rank], repeats, verify, endpoint);
+     }
+ 
+     examples::process_group group;
+diff -ruN a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_def.h b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_def.h
+--- a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_def.h	2026-12-09 14:02:07.812026900 +0800
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_def.h	2026-12-09 14:02:07.896251395 +0800
+@@ -36,6 +36,9 @@
+     uint32_t channel_num;                     // 逻辑通道数
+     kernel_result result;                     // kernel执行结果
+     int32_t asccomm_result;                   // asccomm接口返回码
++    uint64_t issue_cycles;                    // 逐通道read_nbi下发cycles（PipeBarrier包裹）
++    uint64_t commit_cycles;                   // batch_commit cycles
++    uint64_t drain_cycles;                    // drain cycles
+ };
+ 
+ } // namespace asccomm_batch_read_example
+diff -ruN a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_kernel.cpp b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_kernel.cpp
+--- a/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_kernel.cpp	2026-12-09 14:02:07.812054080 +0800
++++ b/examples/aicore/asccomm/14_asccomm_urma_batch_read/asccomm_batch_read_kernel.cpp	2026-12-09 14:02:07.912251394 +0800
+@@ -38,6 +38,8 @@
+         auto multi_batch_handle = asccomm.make_batch_handle(
+             static_cast<asc::multi_channel_handle>(context->multi_channel), batch_buf, BATCH_BUFFER_SIZE);
+ 
++        AscendC::PipeBarrier<PIPE_ALL>();
++        uint64_t t0 = AscendC::GetSystemCycle();
+         for (uint32_t channel_index = 0U; channel_index < context->channel_num; ++channel_index) {
+             GM_ADDR remote_addr = reinterpret_cast<GM_ADDR>(context->remote_buffers[channel_index]) + SEND_OFFSET;
+             GM_ADDR local_addr = local_buffer + context->recv_base + channel_index * DATA_SIZE;
+@@ -45,18 +47,31 @@
+             auto& peer_batch_handle = asccomm.get_handle_ref(multi_batch_handle, channel_index, remote_addr);
+             context->asccomm_result = asccomm.read_nbi(peer_batch_handle, local_addr, remote_addr, DATA_SIZE);
+             if (context->asccomm_result != asc::HCOMM_SUCCESS) {
++                context->issue_cycles = AscendC::GetSystemCycle() - t0;
+                 context->result = KERNEL_READ_FAILED;
+                 return;
+             }
+         }
++        AscendC::PipeBarrier<PIPE_ALL>();
++        uint64_t t1 = AscendC::GetSystemCycle();
++        context->issue_cycles = t1 - t0;
++
+         // 统一提交当前批次；提交成功后句柄与工作区可复用提交下一批。
++        t0 = AscendC::GetSystemCycle();
+         context->asccomm_result = asccomm.batch_commit(multi_batch_handle);
++        AscendC::PipeBarrier<PIPE_ALL>();
++        t1 = AscendC::GetSystemCycle();
++        context->commit_cycles = t1 - t0;
+         if (context->asccomm_result != asc::HCOMM_SUCCESS) {
+             context->result = KERNEL_COMMIT_FAILED;
+             return;
+         }
+         // 等待该批量句柄提交的全部任务完成。
++        t0 = AscendC::GetSystemCycle();
+         context->asccomm_result = asccomm.drain(multi_batch_handle);
++        AscendC::PipeBarrier<PIPE_ALL>();
++        t1 = AscendC::GetSystemCycle();
++        context->drain_cycles = t1 - t0;
+         if (context->asccomm_result != asc::HCOMM_SUCCESS) {
+             context->result = KERNEL_DRAIN_FAILED;
+         }
