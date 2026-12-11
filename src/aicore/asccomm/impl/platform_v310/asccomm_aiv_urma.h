@@ -688,6 +688,10 @@ __aicore__ inline void asccomm_impl<COMM_PROTOCOL_UB_CTP>::commit_impl(
     __gm__ ChannelEntity* channel_entity = (__gm__ ChannelEntity*)channel;
     auto cq_ctx = channel_entity->cqContextAddr[ASCCOMM_URMA_DEFAULT_QP_IDX];
     sync_action<PIPE_MTE3, PIPE_S>(EVENT_ID7);
+    // Flush the channel counters stored by preceding post_send calls (cross-kernel contract, see
+    // unlock): once per commit, avoiding a per-WQE flush cost on the normal path.
+    cache_write_through<uint8_t>(
+        reinterpret_cast<__gm__ uint8_t*>(channel_entity) + offsetof(ChannelEntity, sqHead), 4U * sizeof(uint32_t));
     st_dev(sq_head, reinterpret_cast<__gm__ uint32_t*>(sq_ctx.contextInfo.ubJfs.dbVa), 0);
     poll_cq_when_cq_overflow(channel, sq_ctx, cq_ctx, sq_head, cqe_cnt);
 }
@@ -963,6 +967,9 @@ __aicore__ inline uint32_t asccomm_impl<COMM_PROTOCOL_UB_CTP>::poll_cq(
     // update CQ tail
     channel_entity->cqTail = cur_tail;
     channel_entity->sqTail = sq_tail;
+    // Same cross-kernel counter-flush contract as batch_commit (see unlock).
+    cache_write_through<uint8_t>(
+        reinterpret_cast<__gm__ uint8_t*>(channel_entity) + offsetof(ChannelEntity, sqHead), 4U * sizeof(uint32_t));
 
     // ring CQ doorbell
     st_dev(cur_tail & 0xFFFFFFU, (__gm__ uint32_t*)cq_ctx.contextInfo.ubJfc.dbVa, 0);
@@ -990,6 +997,9 @@ __aicore__ inline uint32_t asccomm_impl<COMM_PROTOCOL_UB_CTP>::poll_batch_cq(
     auto* channel_entity = reinterpret_cast<__gm__ ChannelEntity*>(batch_handle.channel_handle);
     channel_entity->sqTail = batch_handle.cursor.sq_tail;
     channel_entity->cqTail = cur_tail;
+    // Same cross-kernel counter-flush contract as batch_commit (see unlock).
+    cache_write_through<uint8_t>(
+        reinterpret_cast<__gm__ uint8_t*>(channel_entity) + offsetof(ChannelEntity, sqHead), 4U * sizeof(uint32_t));
     st_dev(cur_tail & 0xFFFFFFU, reinterpret_cast<__gm__ uint32_t*>(batch_handle.cq_context.contextInfo.ubJfc.dbVa), 0);
     return ASCCOMM_SUCCESS;
 }
@@ -1160,6 +1170,13 @@ __aicore__ inline int32_t asccomm_impl<COMM_PROTOCOL_UB_CTP>::batch_commit(ubc_b
     batch_handle.cursor.sq_head = new_sq_head;
     channel_entity->sqHead = new_sq_head;
     channel_entity->cqHead = batch_handle.cursor.cq_head;
+    // Cross-kernel reuse contract (see unlock): the four channel counters are plain scalar stores
+    // and must be written through to the coherence point, otherwise the next kernel's
+    // make_batch_handle snapshot reads stale values, posts WQEs into already-consumed SQ slots and
+    // rings a doorbell behind the engine cursor (WQEs silently dropped; drain vacuously succeeds
+    // on stale CQEs).
+    cache_write_through<uint8_t>(
+        reinterpret_cast<__gm__ uint8_t*>(channel_entity) + offsetof(ChannelEntity, sqHead), 4U * sizeof(uint32_t));
     sync_action<PIPE_MTE3, PIPE_S>(EVENT_ID7);
     st_dev(new_sq_head, reinterpret_cast<__gm__ uint32_t*>(batch_handle.sq_context.contextInfo.ubJfs.dbVa), 0);
 
