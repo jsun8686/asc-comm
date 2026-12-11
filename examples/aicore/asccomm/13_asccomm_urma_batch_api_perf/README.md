@@ -194,6 +194,7 @@ for batch in {min, min×2, ..., max}:        # --batch-range，默认只 1024 �
   | `--rounds` | `1` | 批轮次重复次数（warmup 固定 50 个完整批轮次，不对外开放） |
   | `--batch-range` | `1024 1024` | 每批请求条数范围（min 起每档 ×2 至 max，含两端；只表示聚合提交条数，不决定地址窗口） |
   | `--batch` | 无 | 单个批大小（等价 `--batch-range N N`；上限由 kernel 运行期校验） |
+  | `--drain-every` | `1` | 带宽口径下每 N 个批轮次才 drain 一次（尾批补一次仍在计时窗内；`max batch × drain-every ≤ 8192` 防 SQ 溢出） |
 
 - 编译选项说明
 

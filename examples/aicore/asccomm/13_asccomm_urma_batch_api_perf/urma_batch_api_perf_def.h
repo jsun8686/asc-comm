@@ -114,6 +114,7 @@ struct kernel_context {
     uint32_t api_mask;
     uint32_t commit_mode; // COMMIT_MODE_COMBINE / COMMIT_MODE_SPLIT
     uint32_t metric_mask;
+    uint32_t drain_every; // bw 口径：每 N 个批轮次 drain 一次（0/1 = 每批，即原行为）
     // [api_idx][0]=失败码 [1]=lat cycles [2]=bw cycles [3]=split 时 batch_commit cycles
     uint64_t timing[API_IDX_COUNT][TIMING_WORDS];
     uint32_t drain_ret; // 最后一次 drain 返回码（0=成功）

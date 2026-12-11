@@ -246,14 +246,17 @@ private:
     }
 
     // 带宽档：单窗口包住全部轮次的 Post、BatchCommit 和 Drain；返回码出窗后判断。
+    // drain_every > 1 时每 N 个批轮次 drain 一次（尾批补一次仍在窗内）；在途上限 =
+    // batch × drain_every 条请求，host 侧已校验不越 SQ 深度的一半。
     template <int op>
     __aicore__ inline bool run_bandwidth(
-        asc::ubc_batch_handle& batch_handle, uint32_t rounds, uint32_t last_batch_index, uint32_t msg_len,
+        asc::ubc_batch_handle& batch_handle, uint32_t rounds, uint32_t batch_cap, uint32_t msg_len,
         GM_ADDR local_fixed, GM_ADDR remote_addr, GM_ADDR flag_slot)
     {
         int32_t ret_post = asc::HCOMM_SUCCESS;
         int32_t ret_commit = asc::HCOMM_SUCCESS;
         int32_t ret = asc::HCOMM_SUCCESS;
+        const uint32_t drain_every = (context->drain_every == 0U) ? 1U : context->drain_every;
         AscendC::PipeBarrier<PIPE_ALL>();
         uint64_t t0 = AscendC::GetSystemCycle();
         for (uint32_t r = 0; r < rounds; ++r) {
@@ -262,6 +265,11 @@ private:
             }
             ret_post = post_batch<op, true>(batch_handle, msg_len, local_fixed, remote_addr, flag_slot);
             ret_commit = asccomm.batch_commit(batch_handle);
+            if ((r + 1U) % drain_every == 0U) {
+                ret = asccomm.drain(batch_handle);
+            }
+        }
+        if (rounds % drain_every != 0U) {
             ret = asccomm.drain(batch_handle);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
