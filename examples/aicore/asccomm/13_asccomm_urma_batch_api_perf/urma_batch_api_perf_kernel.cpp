@@ -250,7 +250,7 @@ private:
     // batch × drain_every 条请求，host 侧已校验不越 SQ 深度的一半。
     template <int op>
     __aicore__ inline bool run_bandwidth(
-        asc::ubc_batch_handle& batch_handle, uint32_t rounds, uint32_t batch_cap, uint32_t msg_len,
+        asc::ubc_batch_handle& batch_handle, uint32_t rounds, uint32_t last_batch_index, uint32_t msg_len,
         GM_ADDR local_fixed, GM_ADDR remote_addr, GM_ADDR flag_slot)
     {
         int32_t ret_post = asc::HCOMM_SUCCESS;
