@@ -187,6 +187,6 @@ void launch_simt_resolve_microbench(
     uint64_t slot_bytes, uint32_t iterations, uint32_t warmup, uint32_t group_lanes)
 {
     simt_resolve_microbench<<<1, 0, stream>>>(
-        reinterpret_cast<const __gm__ ResolveTables*>(tables), channel, send_buf_idx, recv_buf_idx, timing, slot_bytes,
+        reinterpret_cast<const ResolveTables*>(tables), channel, send_buf_idx, recv_buf_idx, timing, slot_bytes,
         iterations, warmup, group_lanes);
 }
