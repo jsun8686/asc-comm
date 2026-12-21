@@ -47,8 +47,7 @@ __simt_callee__ inline void ResolveOne(
         reinterpret_cast<uint64_t>(remoteBase) + static_cast<uint64_t>(kvAddrOff[srcBlk]) +
         static_cast<uint64_t>(srcOff) * slotBytes);
     dstOut = reinterpret_cast<__gm__ void*>(
-        reinterpret_cast<uint64_t>(localBase) + static_cast<uint64_t>(dstBlk) * slotBytes +
-        static_cast<uint64_t>(dstOff) * slotBytes);
+        reinterpret_cast<uint64_t>(localBase) + (static_cast<uint64_t>(dstBlk) * t->blockSize + dstOff) * slotBytes);
 }
 
 // 阶段循环：count 条请求，每轮每 lane 一条（round = i / groupSize，条目 = 轮内
